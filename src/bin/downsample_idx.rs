@@ -412,17 +412,26 @@ fn storing_instant(ts: i64, s: i64, t: i64) -> i64 {
     ((ts - t).div_euclid(s) + 1) * s
 }
 
+/// Per row, the ts of the first copied row after it (`i64::MAX` if none).
+fn next_copied_ts(rows: &[Row]) -> Vec<i64> {
+    let mut next = vec![i64::MAX; rows.len()];
+    for i in (0..rows.len().saturating_sub(1)).rev() {
+        let r = rows[i + 1];
+        next[i] = if r.1 { next[i + 1] } else { r.0.shard_ts_ms() };
+    }
+    next
+}
+
 /// `[i, j]`: the window of rewritten rows starting at `i` (same storing
 /// instant, no copied row between), and the ts of the next copied row (or
-/// `i64::MAX`).
-fn window(rows: &[Row], i: usize, c: Cadence) -> (usize, i64, i64) {
+/// `i64::MAX`), from [`next_copied_ts`].
+fn window(rows: &[Row], next: &[i64], i: usize, c: Cadence) -> (usize, i64, i64) {
     let k = storing_instant(rows[i].0.shard_ts_ms(), c.s, c.t);
     let mut j = i;
     while j + 1 < rows.len() && rows[j + 1].1 && rows[j + 1].0.shard_ts_ms() < k + c.t {
         j += 1;
     }
-    let next_copied = rows[j + 1..].iter().find(|r| !r.1).map_or(i64::MAX, |r| r.0.shard_ts_ms());
-    (j, k, next_copied)
+    (j, k, next[j])
 }
 
 /// The day's stored rows (module doc). `rows` must be one day's, ts non-decreasing.
@@ -434,6 +443,7 @@ fn downsample(rows: &[Row], c: Cadence) -> Result<Vec<IndexRecord>> {
         ensure!(ts >= prev && ts < day_end, "ts {ts} out of order or outside the day");
         prev = ts;
     }
+    let next = next_copied_ts(rows);
     let mut gate = DeltaGate::default();
     let mut out: Vec<IndexRecord> = Vec::with_capacity(rows.len() / (c.s / c.t) as usize + 1);
     let mut i = 0;
@@ -446,7 +456,7 @@ fn downsample(rows: &[Row], c: Cadence) -> Result<Vec<IndexRecord>> {
             i += 1;
             continue;
         }
-        let (j, k, next_copied) = window(rows, i, c);
+        let (j, k, next_copied) = window(rows, &next, i, c);
         i = j + 1;
         let mut cand = rows[j].0;
         let ts = cand.shard_ts_ms();
@@ -502,6 +512,7 @@ fn verify(rows: &[Row], out: &[IndexRecord], c: Cadence) -> Result<()> {
     // each storing instant of rewritten rows the source's latest body is the
     // stored latest body (spot equality), and every stored body is that
     // instant's source body.
+    let next = next_copied_ts(rows);
     let (mut o, mut i) = (0usize, 0usize);
     while i < rows.len() {
         if !rows[i].1 {
@@ -510,7 +521,7 @@ fn verify(rows: &[Row], out: &[IndexRecord], c: Cadence) -> Result<()> {
             i += 1;
             continue;
         }
-        let (j, k, next_copied) = window(rows, i, c);
+        let (j, k, next_copied) = window(rows, &next, i, c);
         let src = rows[j].0;
         i = j + 1;
         if k >= day_end && next_copied == i64::MAX {
