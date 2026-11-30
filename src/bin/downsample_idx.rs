@@ -211,7 +211,7 @@ fn main() -> Result<()> {
     } else {
         a.ticker.clone()
     };
-    let (mut fail, mut bytes_in, mut bytes_out) = (0u64, 0u64, 0u64);
+    let (mut fail, mut installed, mut bytes_in, mut bytes_out) = (0u64, 0u64, 0u64, 0u64);
     for id in ids {
         for date in shard::day_range_inclusive(from, to) {
             let src = shard::shard_path(&input.join(id.to_string()), date, "idx");
@@ -221,6 +221,9 @@ fn main() -> Result<()> {
             let staged = shard::shard_path(&out.join(id.to_string()), date, "idx");
             match run_one(&a, id, date, &src, &staged) {
                 Ok((status, n_in, n_out, n_splice)) => {
+                    if status == "INSTALLED" {
+                        installed += 1;
+                    }
                     bytes_in += n_in as u64 * REC as u64;
                     bytes_out += n_out as u64 * REC as u64;
                     println!("{id}\t{date}\t{status}\t{n_in}\t{n_out}\t{}\t{}\t{n_splice}", n_in * REC, n_out * REC);
@@ -234,6 +237,15 @@ fn main() -> Result<()> {
     }
     println!("TOTAL\tin_bytes={bytes_in}\tout_bytes={bytes_out}\treclaim_bytes={}\tfailed={fail}",
         bytes_in as i64 - bytes_out as i64);
+    if installed > 0 {
+        eprintln!(
+            "WARNING: {installed} .idx shard(s) INSTALLED. Their .s10/.renko still come from the \
+             old rows and now disagree with the new .idx. For every installed day run \
+             `s10-from-idx config.yml <BASE-QUOTE> --to-date <D>` then \
+             `renko-from-idx <BASE> <QUOTE>`, and verify with integrity-check. \
+             See docs/series-factory.md (Storage-cadence rollout runbook)."
+        );
+    }
     if fail > 0 {
         std::process::exit(1);
     }
