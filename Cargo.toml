@@ -99,6 +99,14 @@ path = "src/bin/onchain_backfill.rs"
 name = "fetch-pyth-history"
 path = "src/bin/fetch_pyth_history.rs"
 
+[[bin]]
+name = "splice-idx-holes"
+path = "src/bin/splice_idx_holes.rs"
+
+[[bin]]
+name = "basis-from-onchain"
+path = "src/bin/basis_from_onchain.rs"
+
 [dependencies]
 # Core async runtime
 tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "fs", "sync", "io-util"] }
