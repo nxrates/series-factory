@@ -108,7 +108,7 @@ Every new symbol, leg or source needs >= 7 d of history in the rollout (`docs/in
 | `data-quality-audit` | Per-ticker PASS/FAIL certifier: zero unexplained gaps, microstructure invariants, statistical fingerprint |
 | `renko-continuity-check` | Cross-shard brick continuity, bricks/day median and MAD, s10 grid continuity |
 | `live-latency-audit` | Wall-clock lag of live shard tips vs SLA budgets |
-| `resample-idx` | Down-sample `.idx` shards to a coarser cadence (last-in-bucket, e.g. 100 ms to 200 ms) |
+| `downsample-idx` | Rewrite closed-day `.idx` shards to the stored cadence (`network.storage_interval_ms`), the live writer's rule; staged, verified, never in place |
 | `migrate-to-sharded` | One-time migration of flat/composite legacy layouts into the MITCH-ID daily-sharded layout |
 | `heal-idx` | Repair sharded `.idx` in place: sort, resample, re-shard |
 

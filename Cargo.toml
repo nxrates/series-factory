@@ -44,8 +44,8 @@ name = "vol-from-s10"
 path = "src/bin/vol_from_s10.rs"
 
 [[bin]]
-name = "resample-idx"
-path = "src/bin/resample_idx.rs"
+name = "downsample-idx"
+path = "src/bin/downsample_idx.rs"
 
 [[bin]]
 name = "nxr-calibrate"
