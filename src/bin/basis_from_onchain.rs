@@ -23,6 +23,7 @@ use mitch::index::Index;
 use mitch::timestamp::from_epoch_ms;
 use nxr_onchain::registry::{load_section, PoolDesc, PoolKind};
 use nxr_sdk::ipc::record::IndexRecord;
+use series_factory::evm_swap::{parse_response, qty, topic0, u128_at, Log};
 use nxr_sdk::shard::{
     day_start_ms, list_shards, read_shard_aligned, write_shard_atomic, ShardRecord, MS_PER_DAY,
     FLAG_HISTORICAL_BACKFILL, FLAG_NO_BOOK,
@@ -30,8 +31,6 @@ use nxr_sdk::shard::{
 use series_factory::basis::{
     base_is_token0, basis_of, compose, median, price_as_of, swap_price, token_decimals,
 };
-use series_factory::idx_splice::FLAG_ONCHAIN_BASIS;
-use sha3::{Digest, Keccak256};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -70,46 +69,12 @@ struct Args {
     /// A stored BTC record older than this at the candidate ts is skipped.
     #[arg(long, default_value_t = 5_000)]
     max_btc_age_ms: i64,
-    /// Use at most this many configured pools (deepest first by config order).
-    #[arg(long, default_value_t = 6)]
+    /// Use at most this many configured pools (round-robin across chains, depth then config order).
+    #[arg(long, default_value_t = 12)]
     max_pools: usize,
     /// Replace existing candidate shards.
     #[arg(long)]
     force: bool,
-}
-
-#[derive(Debug, Clone)]
-struct Log {
-    block: u64,
-    idx: u64,
-    data: Vec<u8>,
-}
-
-fn qty(v: &serde_json::Value) -> Option<u64> {
-    match v {
-        serde_json::Value::Number(n) => n.as_u64(),
-        serde_json::Value::String(s) => match s.strip_prefix("0x") {
-            Some(h) => u64::from_str_radix(h, 16).ok(),
-            None => s.parse().ok(),
-        },
-        _ => None,
-    }
-}
-
-fn topic0(sig: &str) -> String {
-    format!("0x{}", hex::encode(Keccak256::digest(sig.as_bytes())))
-}
-
-fn word(d: &[u8], i: usize) -> Option<&[u8]> {
-    d.get(32 * i..32 * i + 32)
-}
-
-fn u128_at(d: &[u8], i: usize) -> Option<u128> {
-    let w = word(d, i)?;
-    w[..16]
-        .iter()
-        .all(|b| *b == 0)
-        .then(|| u128::from_be_bytes(w[16..].try_into().unwrap()))
 }
 
 fn hs_chain(chain: &str) -> Option<u64> {
@@ -297,36 +262,6 @@ impl Hs {
     }
 }
 
-fn parse_response(resp: &serde_json::Value) -> Result<(Vec<(Log, u64)>, u64)> {
-    let mut ts: HashMap<u64, u64> = HashMap::new();
-    let mut logs = vec![];
-    for page in resp["data"].as_array().into_iter().flatten() {
-        for b in page["blocks"].as_array().into_iter().flatten() {
-            if let (Some(n), Some(t)) = (qty(&b["number"]), qty(&b["timestamp"])) {
-                ts.insert(n, t);
-            }
-        }
-        for l in page["logs"].as_array().into_iter().flatten() {
-            let data = l["data"]
-                .as_str()
-                .and_then(|s| hex::decode(s.trim_start_matches("0x")).ok())
-                .unwrap_or_default();
-            if let Some(block) = qty(&l["block_number"]) {
-                logs.push((
-                    Log {
-                        block,
-                        idx: qty(&l["log_index"]).unwrap_or(0),
-                        data,
-                    },
-                    *ts.get(&block).unwrap_or(&0),
-                ));
-            }
-        }
-    }
-    let next = qty(&resp["next_block"]).unwrap_or(0);
-    Ok((logs, next))
-}
-
 // ---------- pools ----------
 
 struct Leg {
@@ -335,21 +270,53 @@ struct Leg {
 }
 
 fn select_pools<'a>(pools: &'a [PoolDesc], asset: &str, max: usize) -> Vec<&'a PoolDesc> {
-    let mut v: Vec<&PoolDesc> = pools
-        .iter()
-        .filter(|p| {
-            p.asset.eq_ignore_ascii_case(asset)
-                && matches!(p.kind, PoolKind::V3 | PoolKind::V4)
-                && matches!(p.quote.to_ascii_uppercase().as_str(), "USDC" | "USDT")
-                && p.locator().is_some()
-                && hs_chain(&p.chain).is_some()
-                && p.base_token.as_deref().and_then(token_decimals).is_some()
-                && p.quote_token.as_deref().and_then(token_decimals).is_some()
-        })
-        .collect();
-    v.sort_by_key(|p| p.mitch_id.unwrap_or(u16::MAX));
-    v.truncate(max);
-    v
+    // Group by chain preserving first-seen order, rank each chain by catalog
+    // depth then config order, then round-robin so one chain cannot fill the
+    // whole cross-check (the config's own basis is multi-venue).
+    let mut groups: Vec<(&str, Vec<(usize, &PoolDesc)>)> = vec![];
+    for (i, p) in pools.iter().enumerate() {
+        if !(p.asset.eq_ignore_ascii_case(asset)
+            && matches!(p.kind, PoolKind::V3 | PoolKind::V4)
+            && matches!(p.quote.to_ascii_uppercase().as_str(), "USDC" | "USDT")
+            && p.locator().is_some()
+            && hs_chain(&p.chain).is_some()
+            && p.base_token.as_deref().and_then(token_decimals).is_some()
+            && p.quote_token.as_deref().and_then(token_decimals).is_some())
+        {
+            continue;
+        }
+        match groups.iter_mut().find(|(c, _)| *c == p.chain.as_str()) {
+            Some((_, v)) => v.push((i, p)),
+            None => groups.push((p.chain.as_str(), vec![(i, p)])),
+        }
+    }
+    for (_, v) in groups.iter_mut() {
+        v.sort_by(|a, b| {
+            b.1.tvl_usd
+                .unwrap_or(0.0)
+                .total_cmp(&a.1.tvl_usd.unwrap_or(0.0))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+    }
+    let mut out = vec![];
+    let mut round = 0usize;
+    while out.len() < max {
+        let mut progressed = false;
+        for (_, v) in groups.iter() {
+            if let Some((_, p)) = v.get(round) {
+                out.push(*p);
+                progressed = true;
+                if out.len() == max {
+                    break;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+        round += 1;
+    }
+    out
 }
 
 fn fetch_series(hs: &Hs, pool: &PoolDesc, from_ms: i64, end_ms: i64) -> Result<Vec<(i64, f64)>> {
@@ -518,9 +485,7 @@ fn main() -> Result<()> {
                                     confidence: 0,
                                     accepted: 1,
                                     rejected: 0,
-                                    flags: FLAG_HISTORICAL_BACKFILL
-                                        | FLAG_NO_BOOK
-                                        | FLAG_ONCHAIN_BASIS,
+                                    flags: FLAG_HISTORICAL_BACKFILL | FLAG_NO_BOOK,
                                 },
                             ));
                         }
@@ -528,6 +493,11 @@ fn main() -> Result<()> {
                 }
             }
             ts += a.step_ms;
+        }
+        if recs.is_empty() {
+            eprintln!("warning: day {day} has no candidates; no shard written");
+            day = day.succ_opt().ok_or_else(|| anyhow!("date overflow"))?;
+            continue;
         }
         let path = out_dir.join(format!("{day}.idx"));
         if path.exists() && !a.force {

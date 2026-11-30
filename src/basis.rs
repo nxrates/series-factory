@@ -101,6 +101,21 @@ pub fn compose(btc_mid: f64, basis: f64) -> Result<f64> {
     Ok(mid)
 }
 
+/// Linear interpolation of the basis between two edge observations.
+pub fn interp_basis(b0: f64, b1: f64, t0: i64, t1: i64, t: i64) -> Option<f64> {
+    if t1 <= t0 || t < t0 || t > t1 {
+        return None;
+    }
+    let w = (t - t0) as f64 / (t1 - t0) as f64;
+    let b = b0 + (b1 - b0) * w;
+    b.is_finite().then_some(b)
+}
+
+/// Error of a prediction against a stored mid, in basis points.
+pub fn err_bp(pred: f64, stored: f64) -> Option<f64> {
+    (pred.is_finite() && stored.is_finite() && stored > 0.0).then(|| (pred / stored - 1.0) * 1e4)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +149,22 @@ mod tests {
     fn median_ignores_bad_values() {
         assert_eq!(median(&[3.0, f64::NAN, 1.0, 2.0, 0.0]), Some(2.0));
         assert_eq!(median(&[]), None);
+    }
+
+    #[test]
+    fn interpolation_hits_both_edges_and_the_midpoint() {
+        assert_eq!(interp_basis(0.001, 0.003, 0, 100, 0), Some(0.001));
+        assert_eq!(interp_basis(0.001, 0.003, 0, 100, 100), Some(0.003));
+        assert_eq!(interp_basis(0.001, 0.003, 0, 100, 50), Some(0.002));
+        assert_eq!(interp_basis(0.001, 0.003, 0, 100, 101), None);
+        assert_eq!(interp_basis(0.001, 0.003, 100, 100, 100), None);
+    }
+
+    #[test]
+    fn error_is_in_basis_points() {
+        assert!((err_bp(101.0, 100.0).unwrap() - 100.0).abs() < 1e-9);
+        assert!((err_bp(99.0, 100.0).unwrap() + 100.0).abs() < 1e-9);
+        assert_eq!(err_bp(1.0, 0.0), None);
     }
 
     #[test]

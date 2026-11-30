@@ -45,6 +45,7 @@ use nxr_onchain::composite::{composite, PoolView};
 use nxr_onchain::pool::{cl_band_depth, twap, v3_price_sqrtpx96, Sample};
 use nxr_onchain::registry::{load_section, PoolDesc, PoolKind, RpcRow};
 use nxr_sdk::ipc::record::IndexRecord;
+use series_factory::evm_swap::{parse_curve, parse_response, parse_v4_swap, qty, topic0, Log};
 use nxr_sdk::resolve_ticker_id;
 use nxr_sdk::shard::{
     day_start_ms, FLAG_CONF_ACTIVE, FLAG_HISTORICAL_BACKFILL, FLAG_NO_BOOK, MS_PER_DAY,
@@ -53,7 +54,6 @@ use serde_json::{json, Value};
 use series_factory::sharding::{
     idx_dir, list_shards, manifest_path, shard_entry_for_idx, shard_path, write_manifest, Manifest,
 };
-use sha3::{Digest, Keccak256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -120,49 +120,6 @@ fn validate_range(from: NaiveDate, to: NaiveDate, today: NaiveDate) -> Result<()
     Ok(())
 }
 
-fn topic0(sig: &str) -> String {
-    format!("0x{}", hex::encode(Keccak256::digest(sig.as_bytes())))
-}
-
-fn word(d: &[u8], i: usize) -> Option<&[u8]> {
-    d.get(32 * i..32 * i + 32)
-}
-
-fn u128_at(d: &[u8], i: usize) -> Option<u128> {
-    let w = word(d, i)?;
-    w[..16]
-        .iter()
-        .all(|b| *b == 0)
-        .then(|| u128::from_be_bytes(w[16..].try_into().unwrap()))
-}
-
-/// Canonically sign-extended 128-bit signed word (int24 / int128).
-fn i128_at(d: &[u8], i: usize) -> Option<i128> {
-    let w = word(d, i)?;
-    let v = i128::from_be_bytes(w[16..].try_into().ok()?);
-    let fill = if v < 0 { 0xff } else { 0 };
-    w[..16].iter().all(|b| *b == fill).then_some(v)
-}
-
-/// v4 `Swap` data: (amount0, amount1, sqrtPriceX96, liquidity, tick, fee) -> (sqrt, liquidity, tick).
-fn parse_v4_swap(d: &[u8]) -> Option<(u128, u128, i32)> {
-    Some((
-        u128_at(d, 2)?,
-        u128_at(d, 3)?,
-        i32::try_from(i128_at(d, 4)?).ok()?,
-    ))
-}
-
-/// Curve `TokenExchange` data: (sold_id, tokens_sold, bought_id, tokens_bought).
-fn parse_curve(d: &[u8]) -> Option<(i128, u128, i128, u128)> {
-    Some((
-        i128_at(d, 0)?,
-        u128_at(d, 1)?,
-        i128_at(d, 2)?,
-        u128_at(d, 3)?,
-    ))
-}
-
 /// One pool, as the events need it.
 struct PoolCfg {
     id: String,
@@ -200,74 +157,6 @@ fn curve_state(
         return None;
     };
     px.is_finite().then_some((px, 4.0 * p.floor))
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct Log {
-    block: u64,
-    idx: u64,
-    topics: Vec<String>,
-    data: Vec<u8>,
-}
-
-fn qty(v: &Value) -> Option<u64> {
-    match v {
-        Value::Number(n) => n.as_u64(),
-        Value::String(s) => match s.strip_prefix("0x") {
-            Some(h) => u64::from_str_radix(h, 16).ok(),
-            None => s.parse().ok(),
-        },
-        _ => None,
-    }
-}
-
-/// One HyperSync response -> (logs with block ts in seconds, next_block).
-fn parse_response(resp: &Value) -> Result<(Vec<(Log, u64)>, u64)> {
-    let mut ts: HashMap<u64, u64> = HashMap::new();
-    let mut logs = vec![];
-    for page in resp["data"].as_array().into_iter().flatten() {
-        for b in page["blocks"].as_array().into_iter().flatten() {
-            if let (Some(n), Some(t)) = (qty(&b["number"]), qty(&b["timestamp"])) {
-                ts.insert(n, t);
-            }
-        }
-        for l in page["logs"].as_array().into_iter().flatten() {
-            let topics: Vec<String> = match l["topics"].as_array() {
-                Some(a) => a
-                    .iter()
-                    .filter_map(|t| t.as_str())
-                    .map(str::to_lowercase)
-                    .collect(),
-                None => (0..4)
-                    .filter_map(|i| l[format!("topic{i}")].as_str())
-                    .map(str::to_lowercase)
-                    .collect(),
-            };
-            let data = hex::decode(l["data"].as_str().unwrap_or("").trim_start_matches("0x"))?;
-            let block =
-                qty(&l["block_number"]).ok_or_else(|| anyhow!("log without block_number"))?;
-            let idx = qty(&l["log_index"]).ok_or_else(|| anyhow!("log without log_index"))?;
-            logs.push((
-                Log {
-                    block,
-                    idx,
-                    topics,
-                    data,
-                },
-                block,
-            ));
-        }
-    }
-    let next = qty(&resp["next_block"]).ok_or_else(|| anyhow!("no next_block"))?;
-    let out = logs
-        .into_iter()
-        .map(|(l, b)| {
-            ts.get(&b)
-                .map(|t| (l, *t))
-                .ok_or_else(|| anyhow!("no timestamp for block {b}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok((out, next))
 }
 
 // ---------- grid ----------

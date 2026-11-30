@@ -1,6 +1,7 @@
 pub mod bar_construction;
 pub mod basis;
 pub mod cli;
+pub mod evm_swap;
 pub mod idx_heal;
 pub mod idx_splice;
 pub mod seam;
