@@ -12,3 +12,4 @@ pub use sources::common::read_tick_file;
 pub use sources::{create_source, TickSource};
 pub use types::{AggregationMode, Config, DataSource, TickFrame};
 pub use vol_bin::VolMmap;
+pub mod evm_swap;
