@@ -230,7 +230,10 @@ impl ParamsStore {
             s.apply(&mut w);
         }
         f(&mut w);
-        let out = serde_json::to_string_pretty(&w)?;
+        // R4: this binary owns only its own fields. Serializing `WeightsFile` would DROP every
+        // top-level key it does not know (`venue_trust`, `trust_blend`, `pool_depth_blend`, and
+        // any future signed-survey key), so unknown keys are carried over from the raw file.
+        let out = merge_unknown_keys(raw.as_deref(), &w)?;
         if raw.as_deref() != Some(out.as_str()) {
             write_atomic_string(&self.path, &out)?;
         }
@@ -1924,6 +1927,23 @@ fn resolve_run_id(staged: Option<&str>, today: chrono::NaiveDate, window_days: u
 
 /// Atomic JSON-string write: `<path>.tmp` + rename. Mirrors
 /// `nxr_sdk::ipc::write_atomic` but for non-Pod payloads.
+
+/// Serialize `w` and re-attach every top-level key present in `prev` that `WeightsFile` does not
+/// model (R4). A missing/ unparseable `prev` serializes `w` alone.
+fn merge_unknown_keys(prev: Option<&str>, w: &WeightsFile) -> Result<String> {
+    let mut out = serde_json::to_value(w)?;
+    if let (Some(old), Some(o)) = (prev.and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok()), out.as_object_mut()) {
+        if let Some(p) = old.as_object() {
+            for (k, v) in p {
+                if !o.contains_key(k) {
+                    o.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    Ok(serde_json::to_string_pretty(&out)?)
+}
+
 fn write_atomic_string(path: &Path, contents: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create_dir_all {:?}", parent))?;
@@ -2403,4 +2423,16 @@ mod tests {
         assert_eq!(dropped.iter().map(|d| d.0).collect::<Vec<_>>(), vec![8]);
         assert!(dropped[0].1.starts_with("no synth .s10"));
     }
+    /// R4: the calibrate writer must preserve keys `WeightsFile` does not model.
+    #[test]
+    fn unknown_survey_keys_survive_a_calibrate_write() {
+        let prev = r#"{"generated_at":"t","venue_trust":{"blofin":{"trust":0.3,"updated_ms":1}},"trust_blend":1.0,"pool_depth_blend":1.0}"#;
+        let w = WeightsFile { generated_at: "t".into(), renko_k_per_ticker: [("7".to_string(), 2.0)].into_iter().collect(), ..Default::default() };
+        let out: serde_json::Value = serde_json::from_str(&merge_unknown_keys(Some(prev), &w).unwrap()).unwrap();
+        assert_eq!(out["venue_trust"]["blofin"]["trust"], 0.3);
+        assert_eq!(out["trust_blend"], 1.0);
+        assert_eq!(out["pool_depth_blend"], 1.0);
+        assert_eq!(out["renko_k_per_ticker"]["7"], 2.0, "owned field written");
+    }
+
 }
