@@ -53,14 +53,17 @@
 //! composite rows strictly inside both, with `FLAG_HISTORICAL_BACKFILL` set.
 //! They are always rewritten (onto the wall-clock grid: merge-idx anchors its
 //! cycles at its first record) and pass the same DeltaGate, so splice and
-//! downsample are one rewrite per day through one installer.
+//! downsample are one rewrite per day in a single pass.
 //!
 //! # Safety
 //!
 //! - Closed days only (`date < (now - 1 h)` UTC): the live writer owns today
 //!   and takes late frames into yesterday until ~00:30.
-//! - Never writes the input in place. Stage mode writes `<out-dir>/<id>/<date>.idx`
-//!   (tmp + fsync + rename + dir fsync), `--out-dir` must lie outside `--input-dir`.
+//! - Never writes the input in place. It only writes new shards to
+//!   `<out-dir>/<id>/<date>.idx` (tmp + fsync + rename + dir fsync);
+//!   `--out-dir` must lie outside `--input-dir`. Swapping a staged shard over
+//!   the live one is an EXTERNAL installer step (owner rule: new files,
+//!   never in place), done with its own backup and verification.
 //! - Every staged shard is verified before it is written: strictly increasing
 //!   ts inside the day, every copied row present byte for byte, every
 //!   rewritten stamp on a storing instant (or its own ts before a copied row),
@@ -68,27 +71,18 @@
 //!   state equals the source state (spot equality); count never above the
 //!   source's.
 //! - Free space: before each write, the target filesystem must keep
-//!   `--min-free-mb` beyond that write (staged copy, backup, install tmp).
-//!   Staging adds ~25% of each 50 ms shard and a backup on the same volume
-//!   keeps 100% of it: usage RISES until backups and staging are deleted.
-//!   Prefer `--backup-dir` on another volume, and go day by day: stage,
-//!   install, check, delete that day's backup and staging.
-//! - `--install` recomputes from the CURRENT input and installs only when the
-//!   staged bytes are identical to that result (so the source did not move
-//!   since staging): original copied to `--backup-dir/<id>/<date>.idx` and read
-//!   back (or `--no-backup`; not on a node's first run), staged bytes written
-//!   beside it as `<date>.idx.tmp`, fsync, renamed over it, dir fsync, read
-//!   back; the ticker's `manifest.json` entry is re-read and upserted right
-//!   before its write. Do not install within 5 min of 00:00 UTC (the live
-//!   writer rewrites manifests at rotation) or while a shard-writing Job runs.
+//!   `--min-free-mb` beyond that write. Staging adds ~25% of each 50 ms shard:
+//!   usage RISES until the staging is deleted after the external install.
+//!   Go day by day: stage, install externally, check, delete that day's
+//!   staging.
 //!
 //! ```sh
 //! downsample-idx --input-dir /data/indexes --out-dir /data/reports/ds200/indexes \
 //!     --from 2026-11-28 --to 2026-11-30 --era-start 2026-11-28T04:38:00Z \
 //!     [--era-end <roll of the storing writer>] [--ticker ID].. [--interval-ms 200 --tick-ms 50] \
 //!     [--splice-dir /data/reports/splice --hole 2026-11-29T00:00:25Z..2026-11-29T00:00:45Z]..
-//! downsample-idx ... --install --backup-dir /other-volume/ds200/backup   # or --no-backup
 //! ```
+//! Exits after staging; the swap over the live root is a separate installer.
 //! Prints one TSV row per shard (`id date status in_n out_n in_bytes out_bytes
 //! spliced`) and a total; exit 1 if any shard failed.
 
@@ -105,7 +99,7 @@ use std::path::{Path, PathBuf};
 #[derive(Parser, Debug)]
 #[command(about = "Rewrite closed-day .idx shards to the stored cadence (staged, verified).")]
 struct Args {
-    /// `indexes/` root holding `<ticker_id>/<YYYY-MM-DD>.idx`. Read-only unless `--install`.
+    /// `indexes/` root holding `<ticker_id>/<YYYY-MM-DD>.idx`. Read-only.
     #[arg(long)]
     input_dir: PathBuf,
     /// Staging `indexes/` root for the rewritten shards (outside `--input-dir`).
@@ -147,15 +141,6 @@ struct Args {
     /// Space every write must leave free on its filesystem, MiB.
     #[arg(long, default_value_t = 4_096)]
     min_free_mb: u64,
-    /// Install staged shards over the input (see module doc).
-    #[arg(long)]
-    install: bool,
-    /// `--install`: keep each original here first (best on another volume).
-    #[arg(long)]
-    backup_dir: Option<PathBuf>,
-    /// `--install` without a backup (the space comes back at once).
-    #[arg(long)]
-    no_backup: bool,
 }
 
 fn parse_instant(s: &str) -> Result<i64, String> {
@@ -183,17 +168,10 @@ fn main() -> Result<()> {
     ensure!(a.tick_ms > 0 && a.tick_ms % 2 == 0 && a.interval_ms >= a.tick_ms && a.interval_ms % a.tick_ms == 0,
         "--interval-ms must be a multiple of an even --tick-ms");
     ensure!(a.era_end.is_none_or(|e| e > a.era_start), "--era-end must follow --era-start");
-    ensure!(!a.install || (a.backup_dir.is_some() != a.no_backup), "--install needs exactly one of --backup-dir, --no-backup");
     let input = fs::canonicalize(&a.input_dir).with_context(|| a.input_dir.display().to_string())?;
     fs::create_dir_all(&a.out_dir)?;
     let out = fs::canonicalize(&a.out_dir)?;
     ensure!(!out.starts_with(&input) && !input.starts_with(&out), "--out-dir and --input-dir must not nest");
-    if let Some(b) = &a.backup_dir {
-        fs::create_dir_all(b)?;
-        let b = fs::canonicalize(b)?;
-        ensure!(!b.starts_with(&input) && !b.starts_with(&out) && !out.starts_with(&b),
-            "--backup-dir must lie outside --input-dir and --out-dir");
-    }
     if let Some(sp) = &a.splice_dir {
         let sp = fs::canonicalize(sp).with_context(|| sp.display().to_string())?;
         ensure!(!sp.starts_with(&input) && !input.starts_with(&sp), "--splice-dir and --input-dir must not nest");
@@ -211,7 +189,7 @@ fn main() -> Result<()> {
     } else {
         a.ticker.clone()
     };
-    let (mut fail, mut installed, mut bytes_in, mut bytes_out) = (0u64, 0u64, 0u64, 0u64);
+    let (mut fail, mut staged_n, mut bytes_in, mut bytes_out) = (0u64, 0u64, 0u64, 0u64);
     for id in ids {
         for date in shard::day_range_inclusive(from, to) {
             let src = shard::shard_path(&input.join(id.to_string()), date, "idx");
@@ -221,8 +199,8 @@ fn main() -> Result<()> {
             let staged = shard::shard_path(&out.join(id.to_string()), date, "idx");
             match run_one(&a, id, date, &src, &staged) {
                 Ok((status, n_in, n_out, n_splice)) => {
-                    if status == "INSTALLED" {
-                        installed += 1;
+                    if status == "STAGED" {
+                        staged_n += 1;
                     }
                     bytes_in += n_in as u64 * REC as u64;
                     bytes_out += n_out as u64 * REC as u64;
@@ -237,12 +215,12 @@ fn main() -> Result<()> {
     }
     println!("TOTAL\tin_bytes={bytes_in}\tout_bytes={bytes_out}\treclaim_bytes={}\tfailed={fail}",
         bytes_in as i64 - bytes_out as i64);
-    if installed > 0 {
+    if staged_n > 0 {
         eprintln!(
-            "WARNING: {installed} .idx shard(s) INSTALLED. Their .s10/.renko still come from the \
-             old rows and now disagree with the new .idx. For every installed day run \
+            "NOTE: {staged_n} .idx shard(s) STAGED under the out-dir; the live root is untouched. \
+             Swap them in with the external installer, then for every swapped day run \
              `s10-from-idx config.yml <BASE-QUOTE> --to-date <D>` then \
-             `renko-from-idx <BASE> <QUOTE>`, and verify with integrity-check. \
+             `renko-from-idx config.yml <BASE> <QUOTE>`, and verify with integrity-check. \
              See docs/series-factory.md (Storage-cadence rollout runbook)."
         );
     }
@@ -308,43 +286,10 @@ fn run_one(a: &Args, id: u64, date: chrono::NaiveDate, src: &Path, staged: &Path
     let backfilled = |v: &[IndexRecord]| v.iter().filter(|r| r.index.flags & FLAG_HISTORICAL_BACKFILL != 0).count();
     let n_splice = backfilled(&out).saturating_sub(backfilled(recs));
     if out_bytes == bytes.as_slice() {
-        // An install killed between the shard and its manifest heals here.
-        if a.install {
-            refresh_manifest(src, date)?;
-        }
         return Ok((if native { "NATIVE" } else { "UNCHANGED" }, recs.len(), out.len(), 0));
     }
-    if !a.install {
-        write_checked(a, staged, out_bytes)?;
-        return Ok(("STAGED", recs.len(), out.len(), n_splice));
-    }
-    let have = fs::read(staged).with_context(|| format!("no staged shard {}", staged.display()))?;
-    ensure!(have == out_bytes, "staged shard differs from a fresh run on the live one: re-stage");
-    if let Some(b) = &a.backup_dir {
-        let dst = shard::shard_path(&b.join(id.to_string()), date, "idx");
-        if dst.exists() {
-            ensure!(fs::read(&dst)? == bytes, "backup {} exists with other bytes", dst.display());
-        } else {
-            write_checked(a, &dst, &bytes)?;
-        }
-    }
-    write_checked(a, src, out_bytes)?;
-    refresh_manifest(src, date)?;
-    Ok(("INSTALLED", recs.len(), out.len(), n_splice))
-}
-
-/// Re-read the ticker's live manifest and upsert this day's entry when it
-/// does not describe the shard on disk. No manifest: nothing to keep in step.
-fn refresh_manifest(src: &Path, date: chrono::NaiveDate) -> Result<()> {
-    let mpath = shard::manifest_path(src.parent().context("shard parent")?);
-    if let Some(mut m) = shard::read_manifest(&mpath)? {
-        let e = shard::shard_entry::<IndexRecord>(date, src)?;
-        if !m.shards.iter().any(|x| x.date == e.date && x.sha256 == e.sha256) {
-            m.upsert(e);
-            shard::write_manifest(&mpath, &m)?;
-        }
-    }
-    Ok(())
+    write_checked(a, staged, out_bytes)?;
+    Ok(("STAGED", recs.len(), out.len(), n_splice))
 }
 
 /// One day's grid: day start, stored cadence `s`, source row spacing `t`.
@@ -757,5 +702,19 @@ mod tests {
         assert_eq!(parse_instant("2025-11-28T00:00:00Z"), Ok(DAY));
         assert_eq!(parse_window("2025-11-28T00:00:00Z..1764288001000"), Ok((DAY, DAY + 1_000)));
         assert!(parse_window("1..1").is_err());
+    }
+
+    #[test]
+    fn cli_stages_only_never_installs_in_place() {
+        let base = ["downsample-idx", "--input-dir", "in", "--out-dir", "out",
+            "--from", "2025-11-28", "--to", "2025-11-28", "--era-start", "0"];
+        assert!(Args::try_parse_from(base).is_ok());
+        // The owner rule is "new files, never in place": no in-place install flag.
+        let bad: &[&[&str]] = &[&["--install"], &["--backup-dir", "/x"], &["--no-backup"]];
+        for flags in bad {
+            let mut argv = base.to_vec();
+            argv.extend_from_slice(flags);
+            assert!(Args::try_parse_from(argv).is_err(), "{flags:?} must not be a flag");
+        }
     }
 }
