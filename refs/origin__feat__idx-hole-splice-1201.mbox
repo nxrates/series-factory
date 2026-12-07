@@ -1,0 +1,2717 @@
+From 65006128e60b7f56e68fc4bbf652bddb12b44914 Mon Sep 17 00:00:00 2001
+From: Paul de Renty <paul@nxrates.com>
+Date: Tue, 1 Dec 2026 05:17:09 +0700
+Subject: [PATCH 1/2] feat(idx): splice holes from onchain basis
+
+---
+ Cargo.toml                    |   8 +
+ src/basis.rs                  | 147 +++++++++
+ src/bin/basis_from_onchain.rs | 579 ++++++++++++++++++++++++++++++++++
+ src/bin/splice_idx_holes.rs   | 111 +++++++
+ src/idx_splice.rs             | 343 ++++++++++++++++++++
+ src/lib.rs                    |   2 +
+ 6 files changed, 1190 insertions(+)
+ create mode 100644 src/basis.rs
+ create mode 100644 src/bin/basis_from_onchain.rs
+ create mode 100644 src/bin/splice_idx_holes.rs
+ create mode 100644 src/idx_splice.rs
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 7734b8b..f599631 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -99,6 +99,14 @@ path = "src/bin/onchain_backfill.rs"
+ name = "fetch-pyth-history"
+ path = "src/bin/fetch_pyth_history.rs"
+ 
++[[bin]]
++name = "splice-idx-holes"
++path = "src/bin/splice_idx_holes.rs"
++
++[[bin]]
++name = "basis-from-onchain"
++path = "src/bin/basis_from_onchain.rs"
++
+ [dependencies]
+ # Core async runtime
+ tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "fs", "sync", "io-util"] }
+diff --git a/src/basis.rs b/src/basis.rs
+new file mode 100644
+index 0000000..c49735f
+--- /dev/null
++++ b/src/basis.rs
+@@ -0,0 +1,147 @@
++//! Composed wrapper basis: a wrapper/USD pool price over the stored BTC/USD
++//! series, producing a wrapper/USD candidate mid.
++//!
++//! The served WBTC/USD and CBBTC/USD series are CAT-2 measured wraps:
++//! `underlying x (1 + basis)`. The basis is a slowly varying, mean-reverting
++//! discount; the fast term is BTC. This module owns the pure math (sqrtPrice
++//! orientation, as-of lookup, median, compose). Network and config live in
++//! `bin/basis_from_onchain.rs`.
++use anyhow::{bail, Result};
++
++/// Token decimals for the pools we price (wrapper 8, USD stables 6).
++pub fn token_decimals(addr: &str) -> Option<u8> {
++    let a = addr.trim_start_matches("0x").to_ascii_lowercase();
++    match a.as_str() {
++        // WBTC and cbBTC are 8-decimal ERC-20s.
++        "2260fac5e5542a773aa44fbcfedf7c193bc2c599"
++        | "cbb7c0000ab88b473b1f5afd9ef808440eed33bf"
++        | "2f2a2543b76a4166549f7aab2e75bef0aefc5b0f"
++        | "0555e30da8f98308edb960aa94c0db47230d2b9c"
++        | "68f180fcce6836688e9084f035309e29bf0a2095"
++        | "d18b7ec58cdf4876f6afebd3ed1730e4ce10414b" => Some(8),
++        // USDC / USDT are 6.
++        "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
++        | "dac17f958d2ee523a2206206994597c13d831ec7"
++        | "833589fcd6edb6e08f4c7c32d4f71b54bda02913"
++        | "af88d065e77c8cc2239327c5edb3a432268e5831"
++        | "0b2c639c533813f4aa9d7837caf62653d097ff85"
++        | "754704bc059f8c67012fed69bc8a327a5aafb603" => Some(6),
++        _ => None,
++    }
++}
++
++/// `token0`/`token1` orientation from addresses (Uniswap orders by address).
++pub fn base_is_token0(base: &str, quote: &str) -> bool {
++    base.trim_start_matches("0x")
++        .to_ascii_lowercase()
++        < quote.trim_start_matches("0x").to_ascii_lowercase()
++}
++
++/// Base-in-quote price for a swap's `sqrtPriceX96`, given token decimals.
++pub fn swap_price(
++    sqrt_px96: u128,
++    dec_base: u8,
++    dec_quote: u8,
++    base_is_t0: bool,
++) -> Option<f64> {
++    let (d0, d1) = if base_is_t0 {
++        (dec_base, dec_quote)
++    } else {
++        (dec_quote, dec_base)
++    };
++    nxr_onchain::pool::v3_price_sqrtpx96(sqrt_px96, d0, d1, base_is_t0)
++}
++
++/// Price at `ts` from a ts-ascending series: the last observation at or before
++/// `ts`, no older than `max_age_ms`.
++pub fn price_as_of(series: &[(i64, f64)], ts: i64, max_age_ms: i64) -> Option<f64> {
++    let i = series.partition_point(|(t, _)| *t <= ts);
++    if i == 0 {
++        return None;
++    }
++    let (t, p) = series[i - 1];
++    (ts - t <= max_age_ms && p.is_finite() && p > 0.0).then_some(p)
++}
++
++/// Lower median of a set of finite positive prices.
++pub fn median(prices: &[f64]) -> Option<f64> {
++    let mut v: Vec<f64> = prices.iter().copied().filter(|p| p.is_finite() && *p > 0.0).collect();
++    if v.is_empty() {
++        return None;
++    }
++    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
++    Some(v[(v.len() - 1) / 2])
++}
++
++/// Measured basis at a stored BTC record: wrapper pool price over the stored
++/// BTC/USD mid, minus one. This is the `wrapper` leg's discount factor.
++pub fn basis_of(wrapper_usd: f64, btc_mid: f64) -> Option<f64> {
++    if !(wrapper_usd.is_finite() && wrapper_usd > 0.0) {
++        return None;
++    }
++    if !(btc_mid.is_finite() && btc_mid > 0.0) {
++        return None;
++    }
++    Some(wrapper_usd / btc_mid - 1.0)
++}
++
++/// Compose the served wrapper mid: the stored (fast) BTC series times the
++/// measured basis.
++pub fn compose(btc_mid: f64, basis: f64) -> Result<f64> {
++    if !(btc_mid.is_finite() && btc_mid > 0.0) {
++        bail!("btc mid must be finite and positive: {btc_mid}");
++    }
++    if !basis.is_finite() {
++        bail!("basis must be finite: {basis}");
++    }
++    let mid = btc_mid * (1.0 + basis);
++    if !(mid.is_finite() && mid > 0.0) {
++        bail!("composed mid is not finite/positive: {mid}");
++    }
++    Ok(mid)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn orientation_and_decimals_follow_address_order() {
++        let wbtc = "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599";
++        let usdc = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
++        assert!(base_is_token0(wbtc, usdc)); // WBTC sorts below USDC
++        assert_eq!(token_decimals(wbtc), Some(8));
++        assert_eq!(token_decimals(usdc), Some(6));
++    }
++
++    #[test]
++    fn sqrt_price_is_price_of_base_in_quote() {
++        // sqrtP = 2^97 -> (2^97/2^96)^2 = 4 = token1 per token0.
++        let sqrt = 1u128 << 97;
++        assert_eq!(swap_price(sqrt, 8, 8, false), Some(0.25));
++        assert_eq!(swap_price(sqrt, 8, 8, true), Some(4.0));
++    }
++
++    #[test]
++    fn as_of_respects_staleness_and_order() {
++        let s = [(1_000i64, 100.0), (2_000, 101.0)];
++        assert_eq!(price_as_of(&s, 1_500, 1_000), Some(100.0));
++        assert_eq!(price_as_of(&s, 5_000, 1_000), None);
++        assert_eq!(price_as_of(&s, 500, 1_000), None);
++    }
++
++    #[test]
++    fn median_ignores_bad_values() {
++        assert_eq!(median(&[3.0, f64::NAN, 1.0, 2.0, 0.0]), Some(2.0));
++        assert_eq!(median(&[]), None);
++    }
++
++    #[test]
++    fn compose_is_the_basis_form() {
++        // wrapper trades 50 bp under BTC: 100_000 pool price vs BTC 100_500.
++        let b = basis_of(100_000.0, 100_500.0).unwrap();
++        assert!((b - (100_000.0 / 100_500.0 - 1.0)).abs() < 1e-12);
++        let mid = compose(100_500.0, b).unwrap();
++        assert!((mid - 100_000.0).abs() < 1e-9);
++    }
++}
+diff --git a/src/bin/basis_from_onchain.rs b/src/bin/basis_from_onchain.rs
+new file mode 100644
+index 0000000..b4c23db
+--- /dev/null
++++ b/src/bin/basis_from_onchain.rs
+@@ -0,0 +1,579 @@
++//! `basis-from-onchain` — rebuild the WBTC/BTC and cbBTC/BTC basis for a window
++//! from on-chain pool swaps (HyperSync) and compose it with the stored BTC
++//! series into candidate `WBTC-USD` / `CBBTC-USD` records.
++//!
++//! Pools are the config's own `onchain.pools` wrapper/USD-stable legs for the
++//! asset (V3/V4, quote USDC/USDT, deepest first by config order), read through
++//! the chain's HyperSync endpoint. `WBTC/cbBTC vs BTC` is measured as
++//! `wrapper_pool_price / stored_BTC_mid - 1`; the candidate mid is
++//! `stored_BTC_mid x (1 + basis)`. The quote stable is read at 1 USD (the same
++//! convention as the config's `anchor: BTC/USDC`). The key is read from
++//! `HYPERSYNC_API_KEY` by name and never printed.
++//!
++//! ```text
++//! HYPERSYNC_API_KEY=... basis-from-onchain --config config.yml --asset WBTC \
++//!     --from 2026-11-19 --to 2026-11-22 --btc-dir btc --out-root candidates
++//! ```
++use anyhow::{anyhow, bail, Context, Result};
++use chrono::NaiveDate;
++use clap::Parser;
++use mitch::common::message_type;
++use mitch::header::MitchHeader;
++use mitch::index::Index;
++use mitch::timestamp::from_epoch_ms;
++use nxr_onchain::registry::{load_section, PoolDesc, PoolKind};
++use nxr_sdk::ipc::record::IndexRecord;
++use nxr_sdk::shard::{
++    day_start_ms, list_shards, read_shard_aligned, write_shard_atomic, ShardRecord, MS_PER_DAY,
++    FLAG_HISTORICAL_BACKFILL, FLAG_NO_BOOK,
++};
++use series_factory::basis::{
++    base_is_token0, basis_of, compose, median, price_as_of, swap_price, token_decimals,
++};
++use series_factory::idx_splice::FLAG_ONCHAIN_BASIS;
++use sha3::{Digest, Keccak256};
++use std::collections::HashMap;
++use std::path::PathBuf;
++
++/// Owner cap on total HyperSync requests per second (kept below it).
++const HS_RPS: u32 = 3;
++const V3_SWAP: &str = "Swap(address,address,int256,int256,uint160,uint128,int24)";
++const V4_SWAP: &str = "Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)";
++
++#[derive(Parser, Debug)]
++#[command(about = "Generate WBTC-USD/CBBTC-USD candidates from on-chain swap basis x stored BTC.")]
++struct Args {
++    #[arg(long)]
++    config: PathBuf,
++    /// WBTC or CBBTC.
++    #[arg(long)]
++    asset: String,
++    /// Served ticker to emit (default `<ASSET>-USD`).
++    #[arg(long)]
++    ticker: Option<String>,
++    #[arg(long)]
++    from: NaiveDate,
++    #[arg(long)]
++    to: NaiveDate,
++    /// Directory of stored BTC/USD day shards (`<YYYY-MM-DD>.idx`).
++    #[arg(long)]
++    btc_dir: PathBuf,
++    /// Candidate output root; writes `<root>/indexes/<ticker_id>/<day>.idx`.
++    #[arg(long)]
++    out_root: PathBuf,
++    /// Candidate grid step. 200 ms matches the live composite cadence.
++    #[arg(long, default_value_t = 200)]
++    step_ms: i64,
++    /// A pool print older than this is not used.
++    #[arg(long, default_value_t = 6)]
++    max_stale_hours: u64,
++    /// A stored BTC record older than this at the candidate ts is skipped.
++    #[arg(long, default_value_t = 5_000)]
++    max_btc_age_ms: i64,
++    /// Use at most this many configured pools (deepest first by config order).
++    #[arg(long, default_value_t = 6)]
++    max_pools: usize,
++    /// Replace existing candidate shards.
++    #[arg(long)]
++    force: bool,
++}
++
++#[derive(Debug, Clone)]
++struct Log {
++    block: u64,
++    idx: u64,
++    data: Vec<u8>,
++}
++
++fn qty(v: &serde_json::Value) -> Option<u64> {
++    match v {
++        serde_json::Value::Number(n) => n.as_u64(),
++        serde_json::Value::String(s) => match s.strip_prefix("0x") {
++            Some(h) => u64::from_str_radix(h, 16).ok(),
++            None => s.parse().ok(),
++        },
++        _ => None,
++    }
++}
++
++fn topic0(sig: &str) -> String {
++    format!("0x{}", hex::encode(Keccak256::digest(sig.as_bytes())))
++}
++
++fn word(d: &[u8], i: usize) -> Option<&[u8]> {
++    d.get(32 * i..32 * i + 32)
++}
++
++fn u128_at(d: &[u8], i: usize) -> Option<u128> {
++    let w = word(d, i)?;
++    w[..16]
++        .iter()
++        .all(|b| *b == 0)
++        .then(|| u128::from_be_bytes(w[16..].try_into().unwrap()))
++}
++
++fn hs_chain(chain: &str) -> Option<u64> {
++    Some(match chain {
++        "ethereum" => 1,
++        "optimism" => 10,
++        "bsc" => 56,
++        "unichain" => 130,
++        "polygon" => 137,
++        "monad" => 143,
++        "base" => 8453,
++        "arbitrum" => 42161,
++        "avalanche" => 43114,
++        _ => return None,
++    })
++}
++
++fn pool_manager(chain: &str) -> Option<&'static str> {
++    Some(match chain {
++        "ethereum" => "0x000000000004444c5dc75cb358380d2e3de08a90",
++        "base" => "0x498581ff718922c3f8e6a244956af099b2652b2b",
++        "arbitrum" => "0x360e68faccca8ca495c1b759fd9eee466db9fb32",
++        "optimism" => "0x9a13f98cb987694c9f086b1f5eb990eea8264ec3",
++        "unichain" => "0x1f98400000000000000000000000000000000004",
++        "monad" => "0x188d586ddcf52439676ca21a244753fa19f9ea8e",
++        _ => return None,
++    })
++}
++
++// ---------- HyperSync ----------
++
++struct Limiter {
++    gap: std::time::Duration,
++    next: std::sync::Mutex<std::time::Instant>,
++}
++
++impl Limiter {
++    fn new(per_sec: u32) -> Self {
++        Self {
++            gap: std::time::Duration::from_millis(1000 / per_sec as u64),
++            next: std::sync::Mutex::new(std::time::Instant::now()),
++        }
++    }
++    fn reserve(&self) -> std::time::Duration {
++        let mut n = self.next.lock().unwrap();
++        let at = (*n).max(std::time::Instant::now());
++        *n = at + self.gap;
++        at - std::time::Instant::now()
++    }
++    fn wait(&self) {
++        std::thread::sleep(self.reserve());
++    }
++    fn back_off(&self, d: std::time::Duration) {
++        let mut n = self.next.lock().unwrap();
++        *n = (*n).max(std::time::Instant::now() + d);
++    }
++}
++
++struct Hs {
++    key: String,
++    agent: ureq::Agent,
++    lim: Limiter,
++}
++
++impl Hs {
++    fn new() -> Result<Self> {
++        let key =
++            std::env::var("HYPERSYNC_API_KEY").map_err(|_| anyhow!("HYPERSYNC_API_KEY unset"))?;
++        let agent = ureq::AgentBuilder::new()
++            .redirects(0)
++            .timeout(std::time::Duration::from_secs(60))
++            .build();
++        Ok(Self {
++            key,
++            agent,
++            lim: Limiter::new(HS_RPS),
++        })
++    }
++
++    fn call(
++        &self,
++        what: &str,
++        mut f: impl FnMut() -> Result<ureq::Response, ureq::Error>,
++    ) -> Result<serde_json::Value> {
++        let mut last = String::new();
++        for n in 0..6 {
++            if n > 0 {
++                self.lim.back_off(std::time::Duration::from_secs(3 * n));
++            }
++            self.lim.wait();
++            match f() {
++                Ok(r) => return Ok(serde_json::from_str(&r.into_string()?)?),
++                Err(ureq::Error::Status(c, r)) => {
++                    if let Some(s) = r.header("retry-after").and_then(|v| v.parse::<u64>().ok()) {
++                        self.lim.back_off(std::time::Duration::from_secs(s.min(120)));
++                    }
++                    if !(matches!(c, 408 | 429) || c >= 500) {
++                        bail!("hypersync {what}: http {c}");
++                    }
++                    last = format!("http {c}");
++                }
++                Err(_) => last = "transport error".into(),
++            }
++        }
++        bail!("hypersync {what}: {last}")
++    }
++
++    fn post(&self, chain: u64, body: &serde_json::Value) -> Result<serde_json::Value> {
++        let url = format!("https://{chain}.hypersync.xyz/query");
++        let b = body.to_string();
++        self.call(&format!("chain {chain}"), || {
++            self.agent
++                .post(&url)
++                .set("Authorization", &format!("Bearer {}", self.key))
++                .send_string(&b)
++        })
++    }
++
++    fn height(&self, chain: u64) -> Result<u64> {
++        let url = format!("https://{chain}.hypersync.xyz/height");
++        let v = self.call(&format!("height {chain}"), || self.agent.get(&url).call())?;
++        qty(&v["height"]).ok_or_else(|| anyhow!("no height"))
++    }
++
++    fn block_ts(&self, chain: u64, n: u64) -> Result<Option<u64>> {
++        let r = self.post(
++            chain,
++            &serde_json::json!({"from_block": n, "to_block": n + 1, "include_all_blocks": true,
++                    "field_selection": {"block": ["number", "timestamp"]}}),
++        )?;
++        Ok(r["data"]
++            .as_array()
++            .into_iter()
++            .flatten()
++            .flat_map(|p| p["blocks"].as_array().into_iter().flatten())
++            .find_map(|b| qty(&b["timestamp"])))
++    }
++
++    fn first_block_at(&self, chain: u64, ts_sec: u64, height: u64) -> Result<u64> {
++        let (mut lo, mut hi) = (0, height + 1);
++        while lo < hi {
++            let mid = (lo + hi) / 2;
++            match self.block_ts(chain, mid)? {
++                Some(t) if t < ts_sec => lo = mid + 1,
++                Some(_) => hi = mid,
++                None => bail!("hypersync returned no block {mid} on chain {chain}"),
++            }
++        }
++        Ok(lo)
++    }
++
++    fn logs(
++        &self,
++        chain: u64,
++        from: u64,
++        to: u64,
++        address: &str,
++        topic0: &str,
++        topic1: Option<&str>,
++    ) -> Result<Vec<(Log, u64)>> {
++        let sel = if let Some(t1) = topic1 {
++            serde_json::json!({"address": [address], "topics": [[topic0], [t1]]})
++        } else {
++            serde_json::json!({"address": [address], "topics": [[topic0]]})
++        };
++        let mut cur = from;
++        let mut out = vec![];
++        while cur < to {
++            let r = self.post(
++                chain,
++                &serde_json::json!({"from_block": cur, "to_block": to, "logs": [sel.clone()],
++                        "field_selection": {
++                            "log": ["block_number", "log_index", "data"],
++                            "block": ["number", "timestamp"]}}),
++            )?;
++            let (page, next) = parse_response(&r)?;
++            out.extend(page);
++            if next <= cur {
++                bail!("hypersync made no progress at block {cur} (next_block {next}, to {to})");
++            }
++            cur = next;
++        }
++        out.sort_by_key(|(l, _)| (l.block, l.idx));
++        Ok(out)
++    }
++}
++
++fn parse_response(resp: &serde_json::Value) -> Result<(Vec<(Log, u64)>, u64)> {
++    let mut ts: HashMap<u64, u64> = HashMap::new();
++    let mut logs = vec![];
++    for page in resp["data"].as_array().into_iter().flatten() {
++        for b in page["blocks"].as_array().into_iter().flatten() {
++            if let (Some(n), Some(t)) = (qty(&b["number"]), qty(&b["timestamp"])) {
++                ts.insert(n, t);
++            }
++        }
++        for l in page["logs"].as_array().into_iter().flatten() {
++            let data = l["data"]
++                .as_str()
++                .and_then(|s| hex::decode(s.trim_start_matches("0x")).ok())
++                .unwrap_or_default();
++            if let Some(block) = qty(&l["block_number"]) {
++                logs.push((
++                    Log {
++                        block,
++                        idx: qty(&l["log_index"]).unwrap_or(0),
++                        data,
++                    },
++                    *ts.get(&block).unwrap_or(&0),
++                ));
++            }
++        }
++    }
++    let next = qty(&resp["next_block"]).unwrap_or(0);
++    Ok((logs, next))
++}
++
++// ---------- pools ----------
++
++struct Leg {
++    desc: PoolDesc,
++    series: Vec<(i64, f64)>,
++}
++
++fn select_pools<'a>(pools: &'a [PoolDesc], asset: &str, max: usize) -> Vec<&'a PoolDesc> {
++    let mut v: Vec<&PoolDesc> = pools
++        .iter()
++        .filter(|p| {
++            p.asset.eq_ignore_ascii_case(asset)
++                && matches!(p.kind, PoolKind::V3 | PoolKind::V4)
++                && matches!(p.quote.to_ascii_uppercase().as_str(), "USDC" | "USDT")
++                && p.locator().is_some()
++                && hs_chain(&p.chain).is_some()
++                && p.base_token.as_deref().and_then(token_decimals).is_some()
++                && p.quote_token.as_deref().and_then(token_decimals).is_some()
++        })
++        .collect();
++    v.sort_by_key(|p| p.mitch_id.unwrap_or(u16::MAX));
++    v.truncate(max);
++    v
++}
++
++fn fetch_series(hs: &Hs, pool: &PoolDesc, from_ms: i64, end_ms: i64) -> Result<Vec<(i64, f64)>> {
++    let chain = hs_chain(&pool.chain).unwrap();
++    let (bt, qt) = (
++        pool.base_token.as_deref().unwrap_or_default(),
++        pool.quote_token.as_deref().unwrap_or_default(),
++    );
++    let (db, dq) = (
++        token_decimals(bt).ok_or_else(|| anyhow!("unknown base decimals {bt}"))?,
++        token_decimals(qt).ok_or_else(|| anyhow!("unknown quote decimals {qt}"))?,
++    );
++    let base_is_t0 = base_is_token0(bt, qt);
++    let h = hs.height(chain)?;
++    let tip = hs
++        .block_ts(chain, h)?
++        .ok_or_else(|| anyhow!("no tip on chain {chain}"))?;
++    if (tip as i64) * 1000 < end_ms {
++        bail!("HyperSync tip of chain {chain} is before --to; data would be truncated");
++    }
++    let b0 = hs.first_block_at(chain, (from_ms / 1000) as u64, h)?;
++    let b1 = hs.first_block_at(chain, (end_ms / 1000) as u64, h)?;
++    let t0 = topic0(if pool.kind == PoolKind::V4 {
++        V4_SWAP
++    } else {
++        V3_SWAP
++    });
++    let (address, t1) = if pool.kind == PoolKind::V4 {
++        (
++            pool_manager(&pool.chain)
++                .ok_or_else(|| anyhow!("no v4 PoolManager for {}", pool.chain))?,
++            pool.pool_id.as_deref(),
++        )
++    } else {
++        (
++            pool.address
++                .as_deref()
++                .ok_or_else(|| anyhow!("v3 pool lacks address"))?,
++            None,
++        )
++    };
++    let logs = hs.logs(chain, b0, b1, address, &t0, t1)?;
++    let mut out = Vec::with_capacity(logs.len());
++    for (l, ts) in logs {
++        let Some(sqrt) = u128_at(&l.data, 2) else {
++            continue;
++        };
++        if let Some(p) = swap_price(sqrt, db, dq, base_is_t0) {
++            out.push(((ts as i64) * 1000, p));
++        }
++    }
++    out.sort_by_key(|(t, _)| *t);
++    Ok(out)
++}
++
++// ---------- main ----------
++
++fn main() -> Result<()> {
++    nxr_sdk::logging::init("info");
++    let a = Args::parse();
++    let asset = a.asset.to_ascii_uppercase();
++    if !matches!(asset.as_str(), "WBTC" | "CBBTC") {
++        bail!("--asset must be WBTC or CBBTC");
++    }
++    if a.to < a.from {
++        bail!("--from after --to");
++    }
++    if a.step_ms <= 0 {
++        bail!("--step-ms must be > 0");
++    }
++    let ticker = a.ticker.clone().unwrap_or_else(|| format!("{asset}-USD"));
++    let ticker_id = nxr_sdk::resolve_ticker_id(&ticker.replace('-', "/"));
++    let sec = load_section(&a.config)?;
++    let pools = select_pools(&sec.pools, &asset, a.max_pools);
++    if pools.is_empty() {
++        bail!("no V3/V4 {asset} USDC/USDT pools in {}", a.config.display());
++    }
++    let (from_ms, end_ms) = (day_start_ms(a.from), day_start_ms(a.to) + MS_PER_DAY);
++    let max_stale_ms = (a.max_stale_hours as i64) * 3_600_000;
++
++    let mut btc_by_day: HashMap<NaiveDate, Vec<(i64, f64)>> = HashMap::new();
++    for (d, p) in list_shards(&a.btc_dir, "idx")? {
++        if d < a.from || d > a.to {
++            continue;
++        }
++        let mut v: Vec<(i64, f64)> = read_shard_aligned::<IndexRecord>(&p)?
++            .iter()
++            .filter(|r| r.index.bid.is_finite() && r.index.ask.is_finite())
++            .map(|r| (r.shard_ts_ms(), (r.index.bid + r.index.ask) / 2.0))
++            .filter(|(_, m)| m.is_finite() && *m > 0.0)
++            .collect();
++        v.sort_by_key(|(t, _)| *t);
++        btc_by_day.insert(d, v);
++    }
++    if btc_by_day.is_empty() {
++        bail!(
++            "no BTC shards for {}..{} under {}",
++            a.from,
++            a.to,
++            a.btc_dir.display()
++        );
++    }
++
++    let hs = Hs::new()?;
++    let mut legs: Vec<Leg> = vec![];
++    for p in pools.iter() {
++        let series = fetch_series(&hs, p, from_ms, end_ms)
++            .with_context(|| format!("fetch {}:{}", p.chain, p.locator().unwrap_or("")))?;
++        if series.is_empty() {
++            eprintln!(
++                "warning: no swaps for {}:{}; pool skipped",
++                p.chain,
++                p.locator().unwrap_or("")
++            );
++            continue;
++        }
++        eprintln!(
++            "pool {}:{} {} ({}) -> {} swaps",
++            p.chain,
++            p.dex,
++            p.locator().unwrap_or(""),
++            p.mitch_id
++                .map(|m| m.to_string())
++                .unwrap_or_else(|| "-".into()),
++            series.len()
++        );
++        legs.push(Leg {
++            desc: (*p).clone(),
++            series,
++        });
++    }
++    if legs.is_empty() {
++        bail!("no usable pool swaps in the window");
++    }
++
++    let mut day = a.from;
++    let mut total = 0usize;
++    let out_dir = a.out_root.join("indexes").join(ticker_id.to_string());
++    let meta_path = a.out_root.join(format!("basis-from-onchain.{asset}.json"));
++    while day <= a.to {
++        let ds = day_start_ms(day);
++        let de = ds + MS_PER_DAY;
++        let btc_day = btc_by_day.get(&day).map(Vec::as_slice).unwrap_or(&[]);
++        let mut recs: Vec<IndexRecord> = vec![];
++        let mut ts = ds;
++        while ts < de {
++            if let Some(btc_mid) = price_as_of(btc_day, ts, a.max_btc_age_ms) {
++                let prices: Vec<f64> = legs
++                    .iter()
++                    .filter_map(|l| price_as_of(&l.series, ts, max_stale_ms))
++                    .collect();
++                if let Some(wrapper_usd) = median(&prices) {
++                    if let Some(basis) = basis_of(wrapper_usd, btc_mid) {
++                        if let Ok(mid) = compose(btc_mid, basis) {
++                            let h = MitchHeader::new(message_type::INDEX, 0, from_epoch_ms(ts), 1);
++                            recs.push(IndexRecord::new(
++                                h,
++                                Index {
++                                    ticker: ticker_id,
++                                    bid: mid,
++                                    ask: mid,
++                                    vbid: 0,
++                                    vask: 0,
++                                    ci: 0,
++                                    tick_count: 0,
++                                    confidence: 0,
++                                    accepted: 1,
++                                    rejected: 0,
++                                    flags: FLAG_HISTORICAL_BACKFILL
++                                        | FLAG_NO_BOOK
++                                        | FLAG_ONCHAIN_BASIS,
++                                },
++                            ));
++                        }
++                    }
++                }
++            }
++            ts += a.step_ms;
++        }
++        let path = out_dir.join(format!("{day}.idx"));
++        if path.exists() && !a.force {
++            bail!("{} exists (--force to replace)", path.display());
++        }
++        let bytes: Vec<u8> = recs
++            .iter()
++            .flat_map(|r| bytemuck::bytes_of(r).to_vec())
++            .collect();
++        write_shard_atomic(&path, &bytes)?;
++        println!(
++            "day={day} ticker={ticker} id={ticker_id} records={} pools={}",
++            recs.len(),
++            legs.len()
++        );
++        total += recs.len();
++        day = day.succ_opt().ok_or_else(|| anyhow!("date overflow"))?;
++    }
++
++    let meta = serde_json::json!({
++        "asset": asset,
++        "ticker": ticker,
++        "ticker_id": ticker_id,
++        "from": a.from.to_string(),
++        "to": a.to.to_string(),
++        "step_ms": a.step_ms,
++        "max_stale_hours": a.max_stale_hours,
++        "max_btc_age_ms": a.max_btc_age_ms,
++        "basis": "wrapper_pool_price(USD stable read at 1) / stored BTC/USD mid - 1",
++        "compose": "stored BTC/USD mid x (1 + basis)",
++        "pools": legs.iter().map(|l| serde_json::json!({
++            "chain": l.desc.chain,
++            "dex": l.desc.dex,
++            "kind": format!("{:?}", l.desc.kind),
++            "locator": l.desc.locator(),
++            "mitch_id": l.desc.mitch_id,
++            "swaps": l.series.len(),
++        })).collect::<Vec<_>>(),
++        "records": total,
++        "source": "hypersync",
++    });
++    std::fs::write(&meta_path, serde_json::to_string_pretty(&meta)?)?;
++    println!(
++        "wrote {} candidate records; meta {}",
++        total,
++        meta_path.display()
++    );
++    Ok(())
++}
+diff --git a/src/bin/splice_idx_holes.rs b/src/bin/splice_idx_holes.rs
+new file mode 100644
+index 0000000..5bb37d7
+--- /dev/null
++++ b/src/bin/splice_idx_holes.rs
+@@ -0,0 +1,111 @@
++//! `splice-idx-holes` — insert candidate records only inside long gaps.
++//!
++//! ```text
++//! splice-idx-holes --shard 2026-11-20.idx --candidates cand.idx \
++//!     --out out.idx --gap-ms 1000 [--dry-run]
++//! ```
++//!
++//! Existing records are copied verbatim; the output is byte-identical outside
++//! the inserted spans. Refuses an unsorted/unaligned shard. Writes nothing to
++//! the input path and refuses `--out` equal to `--shard`.
++use anyhow::{bail, Context, Result};
++use clap::Parser;
++use series_factory::idx_splice::{splice, SpliceParams};
++use std::path::{Path, PathBuf};
++
++#[derive(Parser, Debug)]
++#[command(about = "Insert candidate .idx records only inside gaps longer than --gap-ms.")]
++struct Args {
++    /// Existing day shard (read-only).
++    #[arg(long)]
++    shard: PathBuf,
++    /// Candidate records, same 56-byte IndexRecord layout.
++    #[arg(long)]
++    candidates: PathBuf,
++    /// Output shard (required unless --dry-run).
++    #[arg(long)]
++    out: Option<PathBuf>,
++    /// Only gaps strictly longer than this (ms) may be filled.
++    #[arg(long, default_value_t = 1_000)]
++    gap_ms: i64,
++    /// Minimum spacing between inserted records (ms).
++    #[arg(long, default_value_t = 200)]
++    min_step_ms: i64,
++    /// Maximum inserted records in any rolling second.
++    #[arg(long, default_value_t = 5)]
++    max_per_sec: u32,
++    /// Print the per-day diff; write nothing.
++    #[arg(long)]
++    dry_run: bool,
++}
++
++fn main() -> Result<()> {
++    nxr_sdk::logging::init("info");
++    let a = Args::parse();
++    let existing =
++        std::fs::read(&a.shard).with_context(|| format!("read {}", a.shard.display()))?;
++    let cand =
++        std::fs::read(&a.candidates).with_context(|| format!("read {}", a.candidates.display()))?;
++    let params = SpliceParams {
++        gap_ms: a.gap_ms,
++        min_step_ms: a.min_step_ms,
++        max_per_sec: a.max_per_sec,
++    };
++    let (out, d) = splice(&existing, &cand, params)?;
++
++    let day = d
++        .day()
++        .map(|d| d.to_string())
++        .unwrap_or_else(|| "unknown".into());
++    println!(
++        "day={day} existing={} candidates={} gaps={} spans_filled={} inserted={} dropped_outside={} dropped_cadence={}",
++        d.existing,
++        d.candidates,
++        d.gaps,
++        d.spans_filled,
++        d.inserted,
++        d.dropped_outside,
++        d.dropped_cadence
++    );
++    for s in &d.spans {
++        println!(
++            "  span {from}..{to} ({secs}s) inserted={n}",
++            from = s.from_ms,
++            to = s.to_ms,
++            secs = (s.to_ms - s.from_ms) / 1000,
++            n = s.inserted
++        );
++    }
++
++    if a.dry_run {
++        println!("dry-run: no file written");
++        return Ok(());
++    }
++    let out_path = a
++        .out
++        .as_ref()
++        .ok_or_else(|| anyhow::anyhow!("--out is required unless --dry-run"))?;
++    if same_file(&a.shard, out_path) {
++        bail!("--out must differ from --shard");
++    }
++    if d.inserted == 0 {
++        println!("no eligible gap: no-op, nothing written");
++        return Ok(());
++    }
++    nxr_sdk::shard::write_shard_atomic(out_path, &out)
++        .with_context(|| format!("write {}", out_path.display()))?;
++    println!(
++        "wrote {} ({} bytes, {} inserted)",
++        out_path.display(),
++        out.len(),
++        d.inserted
++    );
++    Ok(())
++}
++
++fn same_file(a: &Path, b: &Path) -> bool {
++    match (a.canonicalize(), b.canonicalize()) {
++        (Ok(a), Ok(b)) => a == b,
++        _ => a == b,
++    }
++}
+diff --git a/src/idx_splice.rs b/src/idx_splice.rs
+new file mode 100644
+index 0000000..8e26df2
+--- /dev/null
++++ b/src/idx_splice.rs
+@@ -0,0 +1,343 @@
++//! Hole-only splice for `.idx` day shards.
++//!
++//! Inserts candidate [`IndexRecord`]s **only** where a day shard has a gap
++//! longer than a threshold between two existing records. Existing records are
++//! copied byte for byte, in order, so the output is identical to the input
++//! outside the inserted spans. Nothing is removed, re-timestamped or rewritten.
++//!
++//! Inserted rows are downsampled to a bounded cadence: at least `min_step_ms`
++//! between inserted rows (200 ms = 5 rec/s by default) and at most
++//! `max_per_sec` rows in any rolling second. Timestamps stay strictly
++//! monotonic because every insertion is strictly between its two bracketing
++//! existing records.
++//!
++//! [`FLAG_ONCHAIN_BASIS`] tags each inserted row as an on-chain-basis backfill
++//! (INDEX flag bit 2; reserved in the Index flag space, distinct from the
++//! Bar-space synthetic-brick bit — `Index.flags` is never copied into
++//! `Bar.flags`). [`FLAG_HISTORICAL_BACKFILL`] and [`FLAG_NO_BOOK`] are set too:
++//! the record was not produced live and no real order book backs its bid/ask.
++use anyhow::{bail, Result};
++use mitch::common::message_type;
++use mitch::header::MitchHeader;
++use mitch::timestamp::from_epoch_ms;
++use nxr_sdk::ipc::record::IndexRecord;
++use nxr_sdk::shard::{
++    ts_ms_to_utc_date, ShardRecord, FLAG_HISTORICAL_BACKFILL, FLAG_NO_BOOK,
++};
++
++pub const RECORD_BYTES: usize = 56;
++
++/// `Index.flags` bit 2: this row is an on-chain-basis backfill (a wrapper
++/// basis read from pool swaps over the stored underlying series). Free in the
++/// Index flag space; Bar-space bit 2 is `FLAG_RENKO_SYNTHETIC_BRICK` and bar
++/// builders never copy index flags.
++pub const FLAG_ONCHAIN_BASIS: u8 = 0b0000_0100;
++
++#[derive(Debug, Clone, Copy)]
++pub struct SpliceParams {
++    /// Only gaps strictly longer than this (milliseconds) may be filled.
++    pub gap_ms: i64,
++    /// Minimum spacing between inserted rows (milliseconds).
++    pub min_step_ms: i64,
++    /// Maximum inserted rows in any rolling second.
++    pub max_per_sec: u32,
++}
++
++impl Default for SpliceParams {
++    fn default() -> Self {
++        Self {
++            gap_ms: 1_000,
++            min_step_ms: 200,
++            max_per_sec: 5,
++        }
++    }
++}
++
++#[derive(Debug, Clone, Default)]
++pub struct GapSpan {
++    /// Existing record immediately before the gap (epoch ms).
++    pub from_ms: i64,
++    /// Existing record immediately after the gap (epoch ms).
++    pub to_ms: i64,
++    pub inserted: usize,
++}
++
++#[derive(Debug, Clone, Default)]
++pub struct SpliceDiff {
++    pub existing: usize,
++    pub candidates: usize,
++    /// Gaps strictly longer than `gap_ms`.
++    pub gaps: usize,
++    /// Gaps that received at least one record.
++    pub spans_filled: usize,
++    pub inserted: usize,
++    /// Candidates outside every eligible gap (or with a non-monotonic ts).
++    pub dropped_outside: usize,
++    /// Candidates inside a gap but rejected by the cadence caps.
++    pub dropped_cadence: usize,
++    pub spans: Vec<GapSpan>,
++}
++
++impl SpliceDiff {
++    pub fn day(&self) -> Option<chrono::NaiveDate> {
++        self.spans.first().map(|s| ts_ms_to_utc_date(s.from_ms))
++    }
++}
++
++fn recs(bytes: &[u8]) -> Result<Vec<IndexRecord>> {
++    if bytes.len() % RECORD_BYTES != 0 {
++        bail!(
++            "unaligned record stream: {} bytes is not a multiple of {RECORD_BYTES}",
++            bytes.len()
++        );
++    }
++    Ok(bytes
++        .chunks_exact(RECORD_BYTES)
++        .map(bytemuck::pod_read_unaligned::<IndexRecord>)
++        .collect())
++}
++
++fn rec_ts(r: &IndexRecord) -> i64 {
++    r.shard_ts_ms()
++}
++
++fn tagged(mut r: IndexRecord) -> IndexRecord {
++    r.index.flags |= FLAG_HISTORICAL_BACKFILL | FLAG_NO_BOOK | FLAG_ONCHAIN_BASIS;
++    let mts = from_epoch_ms(rec_ts(&r));
++    let mut h = MitchHeader::new(
++        message_type::INDEX,
++        r.header.provider_id(),
++        mts,
++        r.header.count.max(1),
++    );
++    h.set_sequence(0);
++    r.header = h;
++    r
++}
++
++/// Splice candidates into `existing`. Returns the output bytes and a diff.
++///
++/// `existing` must be a whole number of records in strictly increasing ts
++/// order; otherwise this refuses (sorting would rewrite bytes outside a hole).
++/// A shard with no eligible gap is a byte-identical no-op.
++pub fn splice(
++    existing: &[u8],
++    candidates: &[u8],
++    params: SpliceParams,
++) -> Result<(Vec<u8>, SpliceDiff)> {
++    if params.gap_ms < 0 || params.min_step_ms <= 0 || params.max_per_sec == 0 {
++        bail!("invalid splice params: {params:?}");
++    }
++    let ex = recs(existing)?;
++    let mut cand = recs(candidates)?;
++    let mut diff = SpliceDiff {
++        existing: ex.len(),
++        candidates: cand.len(),
++        ..Default::default()
++    };
++    if ex.is_empty() {
++        return Ok((existing.to_vec(), diff));
++    }
++    for w in ex.windows(2) {
++        if rec_ts(&w[1]) <= rec_ts(&w[0]) {
++            bail!(
++                "shard timestamps are not strictly increasing ({} then {}); refusing to splice",
++                rec_ts(&w[0]),
++                rec_ts(&w[1])
++            );
++        }
++    }
++    cand.sort_by_key(rec_ts);
++    let cand_ts: Vec<i64> = cand.iter().map(rec_ts).collect();
++
++    let mut out: Vec<u8> = Vec::with_capacity(existing.len() + cand.len() * RECORD_BYTES);
++    for i in 0..ex.len() {
++        // Existing bytes verbatim: identity outside inserted spans.
++        out.extend_from_slice(&existing[i * RECORD_BYTES..(i + 1) * RECORD_BYTES]);
++        let Some(next) = ex.get(i + 1) else { continue };
++        let a = rec_ts(&ex[i]);
++        let b = rec_ts(next);
++        if b.saturating_sub(a) <= params.gap_ms {
++            continue;
++        }
++        diff.gaps += 1;
++        let lo = cand_ts.partition_point(|&t| t <= a);
++        let hi = cand_ts.partition_point(|&t| t < b);
++        let mut span = GapSpan {
++            from_ms: a,
++            to_ms: b,
++            inserted: 0,
++        };
++        let mut last: Option<i64> = None;
++        let mut window: std::collections::VecDeque<i64> = Default::default();
++        for c in &cand[lo..hi] {
++            let t = rec_ts(c);
++            if let Some(l) = last {
++                if t - l < params.min_step_ms {
++                    diff.dropped_cadence += 1;
++                    continue;
++                }
++            }
++            while window.front().is_some_and(|&w| w <= t - 1_000) {
++                window.pop_front();
++            }
++            if window.len() >= params.max_per_sec as usize {
++                diff.dropped_cadence += 1;
++                continue;
++            }
++            out.extend_from_slice(bytemuck::bytes_of(&tagged(*c)));
++            window.push_back(t);
++            last = Some(t);
++            span.inserted += 1;
++            diff.inserted += 1;
++        }
++        if span.inserted > 0 {
++            diff.spans_filled += 1;
++            diff.spans.push(span);
++        } else {
++            diff.dropped_outside += hi - lo;
++        }
++    }
++    // Candidates that landed in no eligible gap at all.
++    let in_gap: usize = ex
++        .windows(2)
++        .filter(|w| rec_ts(&w[1]) - rec_ts(&w[0]) > params.gap_ms)
++        .map(|w| {
++            let (a, b) = (rec_ts(&w[0]), rec_ts(&w[1]));
++            let lo = cand_ts.partition_point(|&t| t <= a);
++            let hi = cand_ts.partition_point(|&t| t < b);
++            hi - lo
++        })
++        .sum();
++    diff.dropped_outside = cand.len().saturating_sub(in_gap);
++    Ok((out, diff))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use mitch::index::Index;
++    use mitch::timestamp::from_epoch_ms;
++
++    const BASE_MS: i64 = 1_800_000_000_000;
++
++    fn rec(ts: i64, mid: f64) -> IndexRecord {
++        let h = MitchHeader::new(
++            message_type::INDEX,
++            0,
++            from_epoch_ms(ts),
++            1,
++        );
++        IndexRecord::new(
++            h,
++            Index {
++                ticker: 42,
++                bid: mid,
++                ask: mid,
++                vbid: 0,
++                vask: 0,
++                ci: 0,
++                tick_count: 0,
++                confidence: 0,
++                accepted: 1,
++                rejected: 0,
++                flags: 0,
++            },
++        )
++    }
++
++    fn bytes(recs: &[IndexRecord]) -> Vec<u8> {
++        recs.iter().flat_map(|r| bytemuck::bytes_of(r).to_vec()).collect()
++    }
++
++    fn day_with_hole() -> (Vec<u8>, Vec<u8>) {
++        let mut ex = vec![];
++        let mut t = BASE_MS;
++        for _ in 0..10 {
++            ex.push(rec(t, 100.0));
++            t += 200;
++        }
++        // 10 s hole
++        let hole_start = t;
++        t += 10_000;
++        for _ in 0..10 {
++            ex.push(rec(t, 101.0));
++            t += 200;
++        }
++        // candidates every 200 ms across the hole, plus outside it
++        let mut cand = vec![];
++        let mut c = hole_start;
++        while c < hole_start + 10_000 {
++            cand.push(rec(c, 100.5));
++            c += 200;
++        }
++        cand.push(rec(hole_start + 10_500, 999.0)); // in second gap? no next record within threshold
++        (bytes(&ex), bytes(&cand))
++    }
++
++    #[test]
++    fn inserts_only_inside_the_hole_and_preserves_every_byte_outside() {
++        let (ex, cand) = day_with_hole();
++        let (out, d) = splice(&ex, &cand, SpliceParams::default()).unwrap();
++        assert_eq!(d.gaps, 1);
++        assert_eq!(d.spans_filled, 1);
++        assert_eq!(d.inserted, d.spans[0].inserted);
++        assert!(d.inserted >= 45 && d.inserted <= 50, "inserted {}", d.inserted);
++
++        // Rebuild the original by removing every tagged (inserted) record.
++        let out_recs = recs(&out).unwrap();
++        let rebuilt: Vec<u8> = out_recs
++            .iter()
++            .filter(|r| r.index.flags & FLAG_ONCHAIN_BASIS == 0)
++            .flat_map(|r| bytemuck::bytes_of(r).to_vec())
++            .collect();
++        assert_eq!(rebuilt, ex, "existing records must be byte-identical");
++        assert_eq!(out.len(), ex.len() + d.inserted * RECORD_BYTES);
++    }
++
++    #[test]
++    fn inserted_cadence_is_bounded_and_ts_monotonic() {
++        let (ex, cand) = day_with_hole();
++        let (out, _) = splice(&ex, &cand, SpliceParams::default()).unwrap();
++        let ts: Vec<i64> = recs(&out).unwrap().iter().map(rec_ts).collect();
++        for w in ts.windows(2) {
++            assert!(w[1] > w[0], "not strictly monotonic: {} {}", w[0], w[1]);
++        }
++        let inserted: Vec<i64> = recs(&out)
++            .unwrap()
++            .iter()
++            .filter(|r| r.index.flags & FLAG_ONCHAIN_BASIS != 0)
++            .map(rec_ts)
++            .collect();
++        for w in inserted.windows(2) {
++            assert!(w[1] - w[0] >= 200, "cadence under 200 ms: {}", w[1] - w[0]);
++        }
++        for i in 0..inserted.len() {
++            let n = inserted[i..].iter().filter(|&&t| t - inserted[i] < 1_000).count();
++            assert!(n <= 5, "{n} inserted records in one second");
++        }
++    }
++
++    #[test]
++    fn no_gap_is_a_byte_identical_no_op() {
++        let mut ex = vec![];
++        let mut t = BASE_MS;
++        for _ in 0..20 {
++            ex.push(rec(t, 100.0));
++            t += 200;
++        }
++        let ex = bytes(&ex);
++        let cand = bytes(&[rec(BASE_MS + 100, 1.0), rec(BASE_MS + 300, 2.0)]);
++        let (out, d) = splice(&ex, &cand, SpliceParams::default()).unwrap();
++        assert_eq!(d.inserted, 0);
++        assert_eq!(d.spans_filled, 0);
++        assert_eq!(out, ex);
++    }
++
++    #[test]
++    fn refuses_unsorted_shard() {
++        let ex = bytes(&[rec(BASE_MS + 200, 1.0), rec(BASE_MS, 2.0)]);
++        let err = splice(&ex, &[], SpliceParams::default()).unwrap_err();
++        assert!(err.to_string().contains("strictly increasing"), "{err}");
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 129e50d..f82c87a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,6 +1,8 @@
+ pub mod bar_construction;
++pub mod basis;
+ pub mod cli;
+ pub mod idx_heal;
++pub mod idx_splice;
+ pub mod seam;
+ pub mod sharding;
+ pub mod sources;
+-- 
+2.50.1 (Apple Git-155)
+
+
+From bb4955338a92ac486ffaef6bab0ee5dc35872fe1 Mon Sep 17 00:00:00 2001
+From: Paul de Renty <paul@nxrates.com>
+Date: Tue, 1 Dec 2026 06:42:43 +0700
+Subject: [PATCH 2/2] fix(idx): interpolate stored basis for hole fills
+
+---
+ Cargo.toml                    |   4 +
+ src/basis.rs                  |  31 +++
+ src/bin/basis_from_onchain.rs | 142 ++++++--------
+ src/bin/basis_from_stored.rs  | 348 ++++++++++++++++++++++++++++++++++
+ src/bin/onchain_backfill.rs   | 113 +----------
+ src/bin/splice_idx_holes.rs   |  75 ++++++--
+ src/evm_swap.rs               | 152 +++++++++++++++
+ src/idx_splice.rs             | 197 ++++++++++++-------
+ src/lib.rs                    |   1 +
+ 9 files changed, 784 insertions(+), 279 deletions(-)
+ create mode 100644 src/bin/basis_from_stored.rs
+ create mode 100644 src/evm_swap.rs
+
+diff --git a/Cargo.toml b/Cargo.toml
+index f599631..6520478 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -107,6 +107,10 @@ path = "src/bin/splice_idx_holes.rs"
+ name = "basis-from-onchain"
+ path = "src/bin/basis_from_onchain.rs"
+ 
++[[bin]]
++name = "basis-from-stored"
++path = "src/bin/basis_from_stored.rs"
++
+ [dependencies]
+ # Core async runtime
+ tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "fs", "sync", "io-util"] }
+diff --git a/src/basis.rs b/src/basis.rs
+index c49735f..95bf7d0 100644
+--- a/src/basis.rs
++++ b/src/basis.rs
+@@ -101,6 +101,21 @@ pub fn compose(btc_mid: f64, basis: f64) -> Result<f64> {
+     Ok(mid)
+ }
+ 
++/// Linear interpolation of the basis between two edge observations.
++pub fn interp_basis(b0: f64, b1: f64, t0: i64, t1: i64, t: i64) -> Option<f64> {
++    if t1 <= t0 || t < t0 || t > t1 {
++        return None;
++    }
++    let w = (t - t0) as f64 / (t1 - t0) as f64;
++    let b = b0 + (b1 - b0) * w;
++    b.is_finite().then_some(b)
++}
++
++/// Error of a prediction against a stored mid, in basis points.
++pub fn err_bp(pred: f64, stored: f64) -> Option<f64> {
++    (pred.is_finite() && stored.is_finite() && stored > 0.0).then(|| (pred / stored - 1.0) * 1e4)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -136,6 +151,22 @@ mod tests {
+         assert_eq!(median(&[]), None);
+     }
+ 
++    #[test]
++    fn interpolation_hits_both_edges_and_the_midpoint() {
++        assert_eq!(interp_basis(0.001, 0.003, 0, 100, 0), Some(0.001));
++        assert_eq!(interp_basis(0.001, 0.003, 0, 100, 100), Some(0.003));
++        assert_eq!(interp_basis(0.001, 0.003, 0, 100, 50), Some(0.002));
++        assert_eq!(interp_basis(0.001, 0.003, 0, 100, 101), None);
++        assert_eq!(interp_basis(0.001, 0.003, 100, 100, 100), None);
++    }
++
++    #[test]
++    fn error_is_in_basis_points() {
++        assert!((err_bp(101.0, 100.0).unwrap() - 100.0).abs() < 1e-9);
++        assert!((err_bp(99.0, 100.0).unwrap() + 100.0).abs() < 1e-9);
++        assert_eq!(err_bp(1.0, 0.0), None);
++    }
++
+     #[test]
+     fn compose_is_the_basis_form() {
+         // wrapper trades 50 bp under BTC: 100_000 pool price vs BTC 100_500.
+diff --git a/src/bin/basis_from_onchain.rs b/src/bin/basis_from_onchain.rs
+index b4c23db..825e85a 100644
+--- a/src/bin/basis_from_onchain.rs
++++ b/src/bin/basis_from_onchain.rs
+@@ -23,6 +23,7 @@ use mitch::index::Index;
+ use mitch::timestamp::from_epoch_ms;
+ use nxr_onchain::registry::{load_section, PoolDesc, PoolKind};
+ use nxr_sdk::ipc::record::IndexRecord;
++use series_factory::evm_swap::{parse_response, qty, topic0, u128_at, Log};
+ use nxr_sdk::shard::{
+     day_start_ms, list_shards, read_shard_aligned, write_shard_atomic, ShardRecord, MS_PER_DAY,
+     FLAG_HISTORICAL_BACKFILL, FLAG_NO_BOOK,
+@@ -30,8 +31,6 @@ use nxr_sdk::shard::{
+ use series_factory::basis::{
+     base_is_token0, basis_of, compose, median, price_as_of, swap_price, token_decimals,
+ };
+-use series_factory::idx_splice::FLAG_ONCHAIN_BASIS;
+-use sha3::{Digest, Keccak256};
+ use std::collections::HashMap;
+ use std::path::PathBuf;
+ 
+@@ -70,48 +69,14 @@ struct Args {
+     /// A stored BTC record older than this at the candidate ts is skipped.
+     #[arg(long, default_value_t = 5_000)]
+     max_btc_age_ms: i64,
+-    /// Use at most this many configured pools (deepest first by config order).
+-    #[arg(long, default_value_t = 6)]
++    /// Use at most this many configured pools (round-robin across chains, depth then config order).
++    #[arg(long, default_value_t = 12)]
+     max_pools: usize,
+     /// Replace existing candidate shards.
+     #[arg(long)]
+     force: bool,
+ }
+ 
+-#[derive(Debug, Clone)]
+-struct Log {
+-    block: u64,
+-    idx: u64,
+-    data: Vec<u8>,
+-}
+-
+-fn qty(v: &serde_json::Value) -> Option<u64> {
+-    match v {
+-        serde_json::Value::Number(n) => n.as_u64(),
+-        serde_json::Value::String(s) => match s.strip_prefix("0x") {
+-            Some(h) => u64::from_str_radix(h, 16).ok(),
+-            None => s.parse().ok(),
+-        },
+-        _ => None,
+-    }
+-}
+-
+-fn topic0(sig: &str) -> String {
+-    format!("0x{}", hex::encode(Keccak256::digest(sig.as_bytes())))
+-}
+-
+-fn word(d: &[u8], i: usize) -> Option<&[u8]> {
+-    d.get(32 * i..32 * i + 32)
+-}
+-
+-fn u128_at(d: &[u8], i: usize) -> Option<u128> {
+-    let w = word(d, i)?;
+-    w[..16]
+-        .iter()
+-        .all(|b| *b == 0)
+-        .then(|| u128::from_be_bytes(w[16..].try_into().unwrap()))
+-}
+-
+ fn hs_chain(chain: &str) -> Option<u64> {
+     Some(match chain {
+         "ethereum" => 1,
+@@ -297,36 +262,6 @@ impl Hs {
+     }
+ }
+ 
+-fn parse_response(resp: &serde_json::Value) -> Result<(Vec<(Log, u64)>, u64)> {
+-    let mut ts: HashMap<u64, u64> = HashMap::new();
+-    let mut logs = vec![];
+-    for page in resp["data"].as_array().into_iter().flatten() {
+-        for b in page["blocks"].as_array().into_iter().flatten() {
+-            if let (Some(n), Some(t)) = (qty(&b["number"]), qty(&b["timestamp"])) {
+-                ts.insert(n, t);
+-            }
+-        }
+-        for l in page["logs"].as_array().into_iter().flatten() {
+-            let data = l["data"]
+-                .as_str()
+-                .and_then(|s| hex::decode(s.trim_start_matches("0x")).ok())
+-                .unwrap_or_default();
+-            if let Some(block) = qty(&l["block_number"]) {
+-                logs.push((
+-                    Log {
+-                        block,
+-                        idx: qty(&l["log_index"]).unwrap_or(0),
+-                        data,
+-                    },
+-                    *ts.get(&block).unwrap_or(&0),
+-                ));
+-            }
+-        }
+-    }
+-    let next = qty(&resp["next_block"]).unwrap_or(0);
+-    Ok((logs, next))
+-}
+-
+ // ---------- pools ----------
+ 
+ struct Leg {
+@@ -335,21 +270,53 @@ struct Leg {
+ }
+ 
+ fn select_pools<'a>(pools: &'a [PoolDesc], asset: &str, max: usize) -> Vec<&'a PoolDesc> {
+-    let mut v: Vec<&PoolDesc> = pools
+-        .iter()
+-        .filter(|p| {
+-            p.asset.eq_ignore_ascii_case(asset)
+-                && matches!(p.kind, PoolKind::V3 | PoolKind::V4)
+-                && matches!(p.quote.to_ascii_uppercase().as_str(), "USDC" | "USDT")
+-                && p.locator().is_some()
+-                && hs_chain(&p.chain).is_some()
+-                && p.base_token.as_deref().and_then(token_decimals).is_some()
+-                && p.quote_token.as_deref().and_then(token_decimals).is_some()
+-        })
+-        .collect();
+-    v.sort_by_key(|p| p.mitch_id.unwrap_or(u16::MAX));
+-    v.truncate(max);
+-    v
++    // Group by chain preserving first-seen order, rank each chain by catalog
++    // depth then config order, then round-robin so one chain cannot fill the
++    // whole cross-check (the config's own basis is multi-venue).
++    let mut groups: Vec<(&str, Vec<(usize, &PoolDesc)>)> = vec![];
++    for (i, p) in pools.iter().enumerate() {
++        if !(p.asset.eq_ignore_ascii_case(asset)
++            && matches!(p.kind, PoolKind::V3 | PoolKind::V4)
++            && matches!(p.quote.to_ascii_uppercase().as_str(), "USDC" | "USDT")
++            && p.locator().is_some()
++            && hs_chain(&p.chain).is_some()
++            && p.base_token.as_deref().and_then(token_decimals).is_some()
++            && p.quote_token.as_deref().and_then(token_decimals).is_some())
++        {
++            continue;
++        }
++        match groups.iter_mut().find(|(c, _)| *c == p.chain.as_str()) {
++            Some((_, v)) => v.push((i, p)),
++            None => groups.push((p.chain.as_str(), vec![(i, p)])),
++        }
++    }
++    for (_, v) in groups.iter_mut() {
++        v.sort_by(|a, b| {
++            b.1.tvl_usd
++                .unwrap_or(0.0)
++                .total_cmp(&a.1.tvl_usd.unwrap_or(0.0))
++                .then_with(|| a.0.cmp(&b.0))
++        });
++    }
++    let mut out = vec![];
++    let mut round = 0usize;
++    while out.len() < max {
++        let mut progressed = false;
++        for (_, v) in groups.iter() {
++            if let Some((_, p)) = v.get(round) {
++                out.push(*p);
++                progressed = true;
++                if out.len() == max {
++                    break;
++                }
++            }
++        }
++        if !progressed {
++            break;
++        }
++        round += 1;
++    }
++    out
+ }
+ 
+ fn fetch_series(hs: &Hs, pool: &PoolDesc, from_ms: i64, end_ms: i64) -> Result<Vec<(i64, f64)>> {
+@@ -518,9 +485,7 @@ fn main() -> Result<()> {
+                                     confidence: 0,
+                                     accepted: 1,
+                                     rejected: 0,
+-                                    flags: FLAG_HISTORICAL_BACKFILL
+-                                        | FLAG_NO_BOOK
+-                                        | FLAG_ONCHAIN_BASIS,
++                                    flags: FLAG_HISTORICAL_BACKFILL | FLAG_NO_BOOK,
+                                 },
+                             ));
+                         }
+@@ -529,6 +494,11 @@ fn main() -> Result<()> {
+             }
+             ts += a.step_ms;
+         }
++        if recs.is_empty() {
++            eprintln!("warning: day {day} has no candidates; no shard written");
++            day = day.succ_opt().ok_or_else(|| anyhow!("date overflow"))?;
++            continue;
++        }
+         let path = out_dir.join(format!("{day}.idx"));
+         if path.exists() && !a.force {
+             bail!("{} exists (--force to replace)", path.display());
+diff --git a/src/bin/basis_from_stored.rs b/src/bin/basis_from_stored.rs
+new file mode 100644
+index 0000000..67409ad
+--- /dev/null
++++ b/src/bin/basis_from_stored.rs
+@@ -0,0 +1,348 @@
++//! `basis-from-stored` — hole candidates from the stored wrapper/BTC series.
++//!
++//! For each wrapper gap longer than `--gap-ms`, take the last stored wrapper
++//! record before the hole and the first after, measure the basis at both edges
++//! against the stored BTC series (each a `--edge-age-ms`, default 5 s, as-of
++//! match), linearly interpolate the basis across the hole, and emit
++//! `candidate(t) = stored_BTC(t) x (1 + basis(t))` on the BTC records inside
++//! the hole, downsampled to `>= 200 ms`. If BTC also has a hole there, the span
++//! is skipped and counted.
++//!
++//! `--holdout` is the quality proof: hold out 2-minute windows on non-hole
++//! stretches of the same days, predict them with the same interpolation, and
++//! report per-day errors in bp against the stored wrapper.
++//!
++//! Records carry `FLAG_HISTORICAL_BACKFILL | FLAG_NO_BOOK`; no free Index flag
++//! bit exists, so none is invented.
++use anyhow::{bail, Context, Result};
++use chrono::NaiveDate;
++use clap::Parser;
++use mitch::common::message_type;
++use mitch::header::MitchHeader;
++use mitch::index::Index;
++use mitch::timestamp::from_epoch_ms;
++use nxr_sdk::ipc::record::IndexRecord;
++use nxr_sdk::shard::{
++    read_shard_aligned, ts_ms_to_utc_date, write_shard_atomic, ShardRecord,
++    FLAG_HISTORICAL_BACKFILL, FLAG_NO_BOOK,
++};
++use series_factory::basis::{compose, err_bp, interp_basis};
++use series_factory::idx_splice::{MAX_PER_SEC, MIN_GAP_MS, MIN_STEP_MS};
++use std::path::PathBuf;
++
++#[derive(Parser, Debug)]
++#[command(about = "Interpolate stored wrapper/BTC basis into hole candidates.")]
++struct Args {
++    /// Stored wrapper day shard (WBTC-USD or CBBTC-USD).
++    #[arg(long)]
++    wrapper_shard: PathBuf,
++    /// Stored BTC-USD day shard for the same UTC day.
++    #[arg(long)]
++    btc_shard: PathBuf,
++    /// Candidate output shard (required unless --holdout).
++    #[arg(long)]
++    out: Option<PathBuf>,
++    /// Only gaps strictly longer than this (ms; hard floor 60 s).
++    #[arg(long, default_value_t = MIN_GAP_MS)]
++    gap_ms: i64,
++    /// Minimum spacing between candidates (ms; hard floor 200).
++    #[arg(long, default_value_t = MIN_STEP_MS)]
++    min_step_ms: i64,
++    /// Max candidates in any rolling second (hard cap 5).
++    #[arg(long, default_value_t = MAX_PER_SEC)]
++    max_per_sec: u32,
++    /// A stored BTC record this old at an edge is not a match.
++    #[arg(long, default_value_t = 5_000)]
++    edge_age_ms: i64,
++    /// Hold-out quality report; writes nothing.
++    #[arg(long)]
++    holdout: bool,
++    /// Hold-out window length.
++    #[arg(long, default_value_t = 120_000)]
++    holdout_window_ms: i64,
++    /// Hold-out window stride.
++    #[arg(long, default_value_t = 300_000)]
++    holdout_stride_ms: i64,
++    #[arg(long)]
++    force: bool,
++}
++
++struct Rec {
++    ts: i64,
++    mid: f64,
++    ticker: u64,
++}
++
++fn load(path: &PathBuf) -> Result<Vec<Rec>> {
++    let v: Vec<IndexRecord> = read_shard_aligned(path)
++        .with_context(|| format!("read {}", path.display()))?;
++    let mut out = Vec::with_capacity(v.len());
++    for r in &v {
++        let mid = (r.index.bid + r.index.ask) / 2.0;
++        if !(mid.is_finite() && mid > 0.0) {
++            continue;
++        }
++        out.push(Rec {
++            ts: r.shard_ts_ms(),
++            mid,
++            ticker: r.index.ticker,
++        });
++    }
++    out.sort_by_key(|r| r.ts);
++    Ok(out)
++}
++
++fn validate(wrapper: &[Rec], btc: &[Rec]) -> Result<(u64, NaiveDate)> {
++    let Some(w) = wrapper.first() else {
++        bail!("wrapper shard is empty");
++    };
++    let ticker = w.ticker;
++    let day = ts_ms_to_utc_date(w.ts);
++    for r in wrapper {
++        if r.ticker != ticker {
++            bail!("wrapper shard mixes tickers");
++        }
++        if ts_ms_to_utc_date(r.ts) != day {
++            bail!("wrapper shard straddles UTC days");
++        }
++    }
++    for r in btc {
++        if ts_ms_to_utc_date(r.ts) != day {
++            bail!("BTC shard is not on the wrapper's day {day}");
++        }
++    }
++    for w in wrapper.windows(2) {
++        if w[1].ts <= w[0].ts {
++            bail!("wrapper timestamps are not strictly increasing");
++        }
++    }
++    Ok((ticker, day))
++}
++
++/// Last record at or before `ts`, within `max_age`.
++fn as_of(recs: &[Rec], ts: i64, max_age: i64) -> Option<&Rec> {
++    let i = recs.partition_point(|r| r.ts <= ts);
++    if i == 0 {
++        return None;
++    }
++    let r = &recs[i - 1];
++    (ts - r.ts <= max_age).then_some(r)
++}
++
++/// Basis at both edges of `(a, b)`, or None when either BTC match is missing.
++fn edge_basis(btc: &[Rec], a: &Rec, b: &Rec, edge_age: i64) -> Option<(f64, f64, f64, f64)> {
++    let ba = as_of(btc, a.ts, edge_age)?;
++    let bb = as_of(btc, b.ts, edge_age)?;
++    Some((
++        a.mid / ba.mid - 1.0,
++        b.mid / bb.mid - 1.0,
++        ba.mid,
++        bb.mid,
++    ))
++}
++
++fn pct(v: &[f64], p: f64) -> f64 {
++    if v.is_empty() {
++        return f64::NAN;
++    }
++    v[((v.len() as f64 - 1.0) * p).round() as usize]
++}
++
++fn main() -> Result<()> {
++    nxr_sdk::logging::init("info");
++    let a = Args::parse();
++    if a.gap_ms < MIN_GAP_MS {
++        bail!("--gap-ms {} < hard minimum {MIN_GAP_MS}", a.gap_ms);
++    }
++    if a.min_step_ms < MIN_STEP_MS {
++        bail!("--min-step-ms {} < hard minimum {MIN_STEP_MS}", a.min_step_ms);
++    }
++    if a.max_per_sec == 0 || a.max_per_sec > MAX_PER_SEC {
++        bail!("--max-per-sec outside 1..={MAX_PER_SEC}");
++    }
++    let wrapper = load(&a.wrapper_shard)?;
++    let btc = load(&a.btc_shard)?;
++    let (ticker, day) = validate(&wrapper, &btc)?;
++
++    if a.holdout {
++        return holdout(&a, &wrapper, &btc);
++    }
++
++    let out_path = a
++        .out
++        .as_ref()
++        .ok_or_else(|| anyhow::anyhow!("--out is required unless --holdout"))?;
++    if out_path.exists() && !a.force {
++        bail!("{} exists (--force to replace)", out_path.display());
++    }
++
++    let mut recs: Vec<IndexRecord> = vec![];
++    let mut gaps = 0usize;
++    let mut filled = 0usize;
++    let mut skipped_btc = 0usize;
++    let mut skipped_edge = 0usize;
++    for w in wrapper.windows(2) {
++        let (a_rec, b_rec) = (&w[0], &w[1]);
++        if b_rec.ts - a_rec.ts <= a.gap_ms {
++            continue;
++        }
++        gaps += 1;
++        let Some((b0, b1, _, _)) = edge_basis(&btc, a_rec, b_rec, a.edge_age_ms) else {
++            skipped_edge += 1;
++            continue;
++        };
++        let inside: Vec<&Rec> = btc
++            .iter()
++            .filter(|r| r.ts > a_rec.ts && r.ts < b_rec.ts)
++            .collect();
++        if inside.is_empty() {
++            skipped_btc += 1;
++            continue;
++        }
++        let mut last = a_rec.ts;
++        let mut n = 0usize;
++        let mut window: std::collections::VecDeque<i64> = Default::default();
++        for r in inside {
++            if b_rec.ts - r.ts < a.min_step_ms || r.ts - last < a.min_step_ms {
++                continue;
++            }
++            while window.front().is_some_and(|&t| t <= r.ts - 1_000) {
++                window.pop_front();
++            }
++            if window.len() >= a.max_per_sec as usize {
++                continue;
++            }
++            let Some(basis) = interp_basis(b0, b1, a_rec.ts, b_rec.ts, r.ts) else {
++                continue;
++            };
++            let Ok(mid) = compose(r.mid, basis) else {
++                continue;
++            };
++            let h = MitchHeader::new(message_type::INDEX, 0, from_epoch_ms(r.ts), 1);
++            recs.push(IndexRecord::new(
++                h,
++                Index {
++                    ticker,
++                    bid: mid,
++                    ask: mid,
++                    vbid: 0,
++                    vask: 0,
++                    ci: 0,
++                    tick_count: 0,
++                    confidence: 0,
++                    accepted: 1,
++                    rejected: 0,
++                    flags: FLAG_HISTORICAL_BACKFILL | FLAG_NO_BOOK,
++                },
++            ));
++            window.push_back(r.ts);
++            last = r.ts;
++            n += 1;
++        }
++        if n > 0 {
++            filled += 1;
++        }
++    }
++    if recs.is_empty() {
++        println!(
++            "day={day} ticker={ticker} gaps={gaps} spans_filled=0 candidates=0 skipped_btc_hole={skipped_btc} skipped_edge_no_btc={skipped_edge}"
++        );
++        println!("no candidates: no shard written");
++        return Ok(());
++    }
++    let bytes: Vec<u8> = recs
++        .iter()
++        .flat_map(|r| bytemuck::bytes_of(r).to_vec())
++        .collect();
++    write_shard_atomic(out_path, &bytes)?;
++    println!(
++        "day={day} ticker={ticker} gaps={gaps} spans_filled={filled} candidates={} skipped_btc_hole={skipped_btc} skipped_edge_no_btc={skipped_edge}",
++        recs.len()
++    );
++    if skipped_btc > 0 || skipped_edge > 0 {
++        println!(
++            "warning: {skipped_btc} gaps skipped because BTC has a hole there; {skipped_edge} skipped for no BTC edge match within {} ms",
++            a.edge_age_ms
++        );
++    }
++    Ok(())
++}
++
++fn holdout(a: &Args, wrapper: &[Rec], btc: &[Rec]) -> Result<()> {
++    let d = ts_ms_to_utc_date(wrapper[0].ts);
++    let ds = nxr_sdk::shard::day_start_ms(d);
++    let de = ds + nxr_sdk::shard::MS_PER_DAY;
++    let mut errs: Vec<f64> = vec![];
++    let mut windows = 0usize;
++    let mut skipped_hole = 0usize;
++    let mut skipped_btc = 0usize;
++    let mut t = ds;
++    while t + a.holdout_window_ms < de {
++        let (s, e) = (t, t + a.holdout_window_ms);
++        // Skip hold-outs that touch an eligible hole or an internal gap > 5 s.
++        let touches_hole = wrapper
++            .windows(2)
++            .any(|w| w[1].ts - w[0].ts > a.gap_ms && w[0].ts < e && w[1].ts > s);
++        let internal_gap = wrapper
++            .windows(2)
++            .any(|w| w[1].ts - w[0].ts > 5_000 && w[0].ts < e && w[1].ts > s);
++        if touches_hole || internal_gap {
++            skipped_hole += 1;
++            t += a.holdout_stride_ms;
++            continue;
++        }
++        // Edges just outside the window.
++        let a_rec = wrapper.iter().rev().find(|r| r.ts < s);
++        let b_rec = wrapper.iter().find(|r| r.ts > e);
++        let (Some(a_rec), Some(b_rec)) = (a_rec, b_rec) else {
++            t += a.holdout_stride_ms;
++            continue;
++        };
++        let Some((b0, b1, _, _)) = edge_basis(&btc, a_rec, b_rec, a.edge_age_ms) else {
++            skipped_btc += 1;
++            t += a.holdout_stride_ms;
++            continue;
++        };
++        let mut n = 0usize;
++        for r in wrapper.iter().filter(|r| r.ts >= s && r.ts <= e) {
++            let Some(btc_r) = as_of(btc, r.ts, a.edge_age_ms) else {
++                continue;
++            };
++            let Some(basis) = interp_basis(b0, b1, a_rec.ts, b_rec.ts, r.ts) else {
++                continue;
++            };
++            let Ok(pred) = compose(btc_r.mid, basis) else {
++                continue;
++            };
++            if let Some(e) = err_bp(pred, r.mid) {
++                errs.push(e);
++                n += 1;
++            }
++        }
++        if n > 0 {
++            windows += 1;
++        }
++        t += a.holdout_stride_ms;
++    }
++    errs.sort_by(|x, y| x.partial_cmp(y).unwrap());
++    if errs.is_empty() {
++        bail!("no hold-out samples");
++    }
++    let abs: Vec<f64> = errs.iter().map(|e| e.abs()).collect();
++    let mut abs_sorted = abs.clone();
++    abs_sorted.sort_by(|x, y| x.partial_cmp(y).unwrap());
++    let mean_abs = abs.iter().sum::<f64>() / abs.len() as f64;
++    println!(
++        "holdout day={d} windows={windows} skipped_hole={skipped_hole} skipped_btc={skipped_btc} samples={} window_ms={} p50_bp={:.3} p90_bp={:.3} p99_bp={:.3} max_abs_bp={:.3} mean_abs_bp={:.3} p50_abs_bp={:.3} p99_abs_bp={:.3}",
++        errs.len(),
++        a.holdout_window_ms,
++        pct(&errs, 0.5),
++        pct(&errs, 0.9),
++        pct(&errs, 0.99),
++        abs_sorted.last().copied().unwrap_or(f64::NAN),
++        mean_abs,
++        pct(&abs_sorted, 0.5),
++        pct(&abs_sorted, 0.99),
++    );
++    Ok(())
++}
+diff --git a/src/bin/onchain_backfill.rs b/src/bin/onchain_backfill.rs
+index 4c7334e..24a285e 100644
+--- a/src/bin/onchain_backfill.rs
++++ b/src/bin/onchain_backfill.rs
+@@ -45,6 +45,7 @@ use nxr_onchain::composite::{composite, PoolView};
+ use nxr_onchain::pool::{cl_band_depth, twap, v3_price_sqrtpx96, Sample};
+ use nxr_onchain::registry::{load_section, PoolDesc, PoolKind, RpcRow};
+ use nxr_sdk::ipc::record::IndexRecord;
++use series_factory::evm_swap::{parse_curve, parse_response, parse_v4_swap, qty, topic0, Log};
+ use nxr_sdk::resolve_ticker_id;
+ use nxr_sdk::shard::{
+     day_start_ms, FLAG_CONF_ACTIVE, FLAG_HISTORICAL_BACKFILL, FLAG_NO_BOOK, MS_PER_DAY,
+@@ -53,7 +54,6 @@ use serde_json::{json, Value};
+ use series_factory::sharding::{
+     idx_dir, list_shards, manifest_path, shard_entry_for_idx, shard_path, write_manifest, Manifest,
+ };
+-use sha3::{Digest, Keccak256};
+ use std::collections::HashMap;
+ use std::path::{Path, PathBuf};
+ 
+@@ -120,49 +120,6 @@ fn validate_range(from: NaiveDate, to: NaiveDate, today: NaiveDate) -> Result<()
+     Ok(())
+ }
+ 
+-fn topic0(sig: &str) -> String {
+-    format!("0x{}", hex::encode(Keccak256::digest(sig.as_bytes())))
+-}
+-
+-fn word(d: &[u8], i: usize) -> Option<&[u8]> {
+-    d.get(32 * i..32 * i + 32)
+-}
+-
+-fn u128_at(d: &[u8], i: usize) -> Option<u128> {
+-    let w = word(d, i)?;
+-    w[..16]
+-        .iter()
+-        .all(|b| *b == 0)
+-        .then(|| u128::from_be_bytes(w[16..].try_into().unwrap()))
+-}
+-
+-/// Canonically sign-extended 128-bit signed word (int24 / int128).
+-fn i128_at(d: &[u8], i: usize) -> Option<i128> {
+-    let w = word(d, i)?;
+-    let v = i128::from_be_bytes(w[16..].try_into().ok()?);
+-    let fill = if v < 0 { 0xff } else { 0 };
+-    w[..16].iter().all(|b| *b == fill).then_some(v)
+-}
+-
+-/// v4 `Swap` data: (amount0, amount1, sqrtPriceX96, liquidity, tick, fee) -> (sqrt, liquidity, tick).
+-fn parse_v4_swap(d: &[u8]) -> Option<(u128, u128, i32)> {
+-    Some((
+-        u128_at(d, 2)?,
+-        u128_at(d, 3)?,
+-        i32::try_from(i128_at(d, 4)?).ok()?,
+-    ))
+-}
+-
+-/// Curve `TokenExchange` data: (sold_id, tokens_sold, bought_id, tokens_bought).
+-fn parse_curve(d: &[u8]) -> Option<(i128, u128, i128, u128)> {
+-    Some((
+-        i128_at(d, 0)?,
+-        u128_at(d, 1)?,
+-        i128_at(d, 2)?,
+-        u128_at(d, 3)?,
+-    ))
+-}
+-
+ /// One pool, as the events need it.
+ struct PoolCfg {
+     id: String,
+@@ -202,74 +159,6 @@ fn curve_state(
+     px.is_finite().then_some((px, 4.0 * p.floor))
+ }
+ 
+-#[derive(Debug, Clone, PartialEq)]
+-struct Log {
+-    block: u64,
+-    idx: u64,
+-    topics: Vec<String>,
+-    data: Vec<u8>,
+-}
+-
+-fn qty(v: &Value) -> Option<u64> {
+-    match v {
+-        Value::Number(n) => n.as_u64(),
+-        Value::String(s) => match s.strip_prefix("0x") {
+-            Some(h) => u64::from_str_radix(h, 16).ok(),
+-            None => s.parse().ok(),
+-        },
+-        _ => None,
+-    }
+-}
+-
+-/// One HyperSync response -> (logs with block ts in seconds, next_block).
+-fn parse_response(resp: &Value) -> Result<(Vec<(Log, u64)>, u64)> {
+-    let mut ts: HashMap<u64, u64> = HashMap::new();
+-    let mut logs = vec![];
+-    for page in resp["data"].as_array().into_iter().flatten() {
+-        for b in page["blocks"].as_array().into_iter().flatten() {
+-            if let (Some(n), Some(t)) = (qty(&b["number"]), qty(&b["timestamp"])) {
+-                ts.insert(n, t);
+-            }
+-        }
+-        for l in page["logs"].as_array().into_iter().flatten() {
+-            let topics: Vec<String> = match l["topics"].as_array() {
+-                Some(a) => a
+-                    .iter()
+-                    .filter_map(|t| t.as_str())
+-                    .map(str::to_lowercase)
+-                    .collect(),
+-                None => (0..4)
+-                    .filter_map(|i| l[format!("topic{i}")].as_str())
+-                    .map(str::to_lowercase)
+-                    .collect(),
+-            };
+-            let data = hex::decode(l["data"].as_str().unwrap_or("").trim_start_matches("0x"))?;
+-            let block =
+-                qty(&l["block_number"]).ok_or_else(|| anyhow!("log without block_number"))?;
+-            let idx = qty(&l["log_index"]).ok_or_else(|| anyhow!("log without log_index"))?;
+-            logs.push((
+-                Log {
+-                    block,
+-                    idx,
+-                    topics,
+-                    data,
+-                },
+-                block,
+-            ));
+-        }
+-    }
+-    let next = qty(&resp["next_block"]).ok_or_else(|| anyhow!("no next_block"))?;
+-    let out = logs
+-        .into_iter()
+-        .map(|(l, b)| {
+-            ts.get(&b)
+-                .map(|t| (l, *t))
+-                .ok_or_else(|| anyhow!("no timestamp for block {b}"))
+-        })
+-        .collect::<Result<Vec<_>>>()?;
+-    Ok((out, next))
+-}
+-
+ // ---------- grid ----------
+ 
+ struct Params {
+diff --git a/src/bin/splice_idx_holes.rs b/src/bin/splice_idx_holes.rs
+index 5bb37d7..78b8920 100644
+--- a/src/bin/splice_idx_holes.rs
++++ b/src/bin/splice_idx_holes.rs
+@@ -1,42 +1,52 @@
+-//! `splice-idx-holes` — insert candidate records only inside long gaps.
++//! `splice-idx-holes` — insert candidate records only inside gaps longer than 60 s.
+ //!
+ //! ```text
+ //! splice-idx-holes --shard 2026-11-20.idx --candidates cand.idx \
+-//!     --out out.idx --gap-ms 1000 [--dry-run]
++//!     --out out.idx --update-manifest [--dry-run]
+ //! ```
+ //!
+ //! Existing records are copied verbatim; the output is byte-identical outside
+-//! the inserted spans. Refuses an unsorted/unaligned shard. Writes nothing to
+-//! the input path and refuses `--out` equal to `--shard`.
++//! the inserted spans. Hard invariants (`>= 200 ms`, `<= 5 rec/s`, `gap > 60 s`)
++//! are enforced in [`series_factory::idx_splice`], not just defaulted. Candidate
++//! ticker/day must match the shard. Writing requires `--update-manifest`: the
++//! day's `manifest.json` entry (size/sha) is refreshed so `backfill_all` does
++//! not treat the grown shard as todo and regenerate over the fill.
+ use anyhow::{bail, Context, Result};
++use chrono::NaiveDate;
+ use clap::Parser;
+-use series_factory::idx_splice::{splice, SpliceParams};
++use series_factory::idx_splice::{splice, SpliceParams, MAX_PER_SEC, MIN_GAP_MS, MIN_STEP_MS};
++use series_factory::sharding::{
++    manifest_path, read_manifest, shard_entry_for_idx, write_manifest, Manifest,
++};
+ use std::path::{Path, PathBuf};
+ 
+ #[derive(Parser, Debug)]
+-#[command(about = "Insert candidate .idx records only inside gaps longer than --gap-ms.")]
++#[command(about = "Insert candidate .idx records only inside gaps longer than 60 s.")]
+ struct Args {
+     /// Existing day shard (read-only).
+     #[arg(long)]
+     shard: PathBuf,
+-    /// Candidate records, same 56-byte IndexRecord layout.
++    /// Candidate records, same 56-byte IndexRecord layout, same ticker/day.
+     #[arg(long)]
+     candidates: PathBuf,
+     /// Output shard (required unless --dry-run).
+     #[arg(long)]
+     out: Option<PathBuf>,
+-    /// Only gaps strictly longer than this (ms) may be filled.
+-    #[arg(long, default_value_t = 1_000)]
++    /// Only gaps strictly longer than this (ms; hard floor 60 s).
++    #[arg(long, default_value_t = MIN_GAP_MS)]
+     gap_ms: i64,
+-    /// Minimum spacing between inserted records (ms).
+-    #[arg(long, default_value_t = 200)]
++    /// Minimum spacing between inserted records (ms; hard floor 200).
++    #[arg(long, default_value_t = MIN_STEP_MS)]
+     min_step_ms: i64,
+-    /// Maximum inserted records in any rolling second.
+-    #[arg(long, default_value_t = 5)]
++    /// Maximum inserted records in any rolling second (hard cap 5).
++    #[arg(long, default_value_t = MAX_PER_SEC)]
+     max_per_sec: u32,
+     /// Print the per-day diff; write nothing.
+     #[arg(long)]
+     dry_run: bool,
++    /// Refresh the output directory's manifest.json entry (required to write).
++    #[arg(long)]
++    update_manifest: bool,
+ }
+ 
+ fn main() -> Result<()> {
+@@ -56,7 +66,7 @@ fn main() -> Result<()> {
+     let day = d
+         .day()
+         .map(|d| d.to_string())
+-        .unwrap_or_else(|| "unknown".into());
++        .unwrap_or_else(|| shard_day(&a.shard).map(|d| d.to_string()).unwrap_or_else(|| "unknown".into()));
+     println!(
+         "day={day} existing={} candidates={} gaps={} spans_filled={} inserted={} dropped_outside={} dropped_cadence={}",
+         d.existing,
+@@ -85,6 +95,9 @@ fn main() -> Result<()> {
+         .out
+         .as_ref()
+         .ok_or_else(|| anyhow::anyhow!("--out is required unless --dry-run"))?;
++    if !a.update_manifest {
++        bail!("refusing to write without --update-manifest (manifest.json must record the new size/hash)");
++    }
+     if same_file(&a.shard, out_path) {
+         bail!("--out must differ from --shard");
+     }
+@@ -94,8 +107,9 @@ fn main() -> Result<()> {
+     }
+     nxr_sdk::shard::write_shard_atomic(out_path, &out)
+         .with_context(|| format!("write {}", out_path.display()))?;
++    update_manifest(out_path)?;
+     println!(
+-        "wrote {} ({} bytes, {} inserted)",
++        "wrote {} ({} bytes, {} inserted) and refreshed manifest",
+         out_path.display(),
+         out.len(),
+         d.inserted
+@@ -103,6 +117,37 @@ fn main() -> Result<()> {
+     Ok(())
+ }
+ 
++fn shard_day(p: &Path) -> Option<NaiveDate> {
++    let stem = p.file_stem()?.to_str()?;
++    NaiveDate::parse_from_str(stem, "%Y-%m-%d").ok()
++}
++
++/// Mirror the manifest contract `days_todo` reads: an entry whose `size_bytes`
++/// matches the file on disk. `backfill_all` then leaves the spliced day alone.
++fn update_manifest(out_path: &Path) -> Result<()> {
++    let dir = out_path
++        .parent()
++        .ok_or_else(|| anyhow::anyhow!("output shard has no parent dir"))?;
++    let date = shard_day(out_path)
++        .ok_or_else(|| anyhow::anyhow!("output shard name is not YYYY-MM-DD.idx"))?;
++    let path = manifest_path(dir);
++    let mut m = match read_manifest(&path)? {
++        Some(m) => m,
++        None => {
++            let ticker_id = nxr_sdk::shard::read_shard_aligned::<nxr_sdk::ipc::record::IndexRecord>(
++                out_path,
++            )?
++            .first()
++            .map(|r| r.index.ticker)
++            .unwrap_or(0);
++            Manifest::new(ticker_id.to_string(), ticker_id, "idx")
++        }
++    };
++    m.upsert(shard_entry_for_idx(date, out_path)?);
++    write_manifest(&path, &m)?;
++    Ok(())
++}
++
+ fn same_file(a: &Path, b: &Path) -> bool {
+     match (a.canonicalize(), b.canonicalize()) {
+         (Ok(a), Ok(b)) => a == b,
+diff --git a/src/evm_swap.rs b/src/evm_swap.rs
+new file mode 100644
+index 0000000..89d1b46
+--- /dev/null
++++ b/src/evm_swap.rs
+@@ -0,0 +1,152 @@
++//! Shared HyperSync log decoding for EVM pool swaps.
++//!
++//! Extracted from the `onchain-backfill` bin so the basis tools use one strict
++//! parser: a log whose block timestamp is missing from the page is an error,
++//! never a silent `ts = 0` (that sorted a print to 1970 and dropped it).
++use anyhow::{anyhow, Result};
++use sha3::{Digest, Keccak256};
++use std::collections::HashMap;
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Log {
++    pub block: u64,
++    pub idx: u64,
++    pub topics: Vec<String>,
++    pub data: Vec<u8>,
++}
++
++pub fn qty(v: &serde_json::Value) -> Option<u64> {
++    match v {
++        serde_json::Value::Number(n) => n.as_u64(),
++        serde_json::Value::String(s) => match s.strip_prefix("0x") {
++            Some(h) => u64::from_str_radix(h, 16).ok(),
++            None => s.parse().ok(),
++        },
++        _ => None,
++    }
++}
++
++pub fn topic0(sig: &str) -> String {
++    format!("0x{}", hex::encode(Keccak256::digest(sig.as_bytes())))
++}
++
++pub fn word(d: &[u8], i: usize) -> Option<&[u8]> {
++    d.get(32 * i..32 * i + 32)
++}
++
++pub fn u128_at(d: &[u8], i: usize) -> Option<u128> {
++    let w = word(d, i)?;
++    w[..16]
++        .iter()
++        .all(|b| *b == 0)
++        .then(|| u128::from_be_bytes(w[16..].try_into().unwrap()))
++}
++
++/// Canonically sign-extended 128-bit signed word (int24 / int128).
++pub fn i128_at(d: &[u8], i: usize) -> Option<i128> {
++    let w = word(d, i)?;
++    let v = i128::from_be_bytes(w[16..].try_into().ok()?);
++    let fill = if v < 0 { 0xff } else { 0 };
++    w[..16].iter().all(|b| *b == fill).then_some(v)
++}
++
++/// v4 `Swap` data: (amount0, amount1, sqrtPriceX96, liquidity, tick, fee) -> (sqrt, liquidity, tick).
++pub fn parse_v4_swap(d: &[u8]) -> Option<(u128, u128, i32)> {
++    Some((
++        u128_at(d, 2)?,
++        u128_at(d, 3)?,
++        i32::try_from(i128_at(d, 4)?).ok()?,
++    ))
++}
++
++/// Curve `TokenExchange` data: (sold_id, tokens_sold, bought_id, tokens_bought).
++pub fn parse_curve(d: &[u8]) -> Option<(i128, u128, i128, u128)> {
++    Some((
++        i128_at(d, 0)?,
++        u128_at(d, 1)?,
++        i128_at(d, 2)?,
++        u128_at(d, 3)?,
++    ))
++}
++
++/// One HyperSync response -> (logs with block ts in seconds, next_block).
++///
++/// Strict: a log without `block_number`/`log_index`, a page without
++/// `next_block`, or a log whose block timestamp is absent from the page is an
++/// error. Silence here loses swaps from a basis.
++pub fn parse_response(resp: &serde_json::Value) -> Result<(Vec<(Log, u64)>, u64)> {
++    let mut ts: HashMap<u64, u64> = HashMap::new();
++    let mut logs = vec![];
++    for page in resp["data"].as_array().into_iter().flatten() {
++        for b in page["blocks"].as_array().into_iter().flatten() {
++            if let (Some(n), Some(t)) = (qty(&b["number"]), qty(&b["timestamp"])) {
++                ts.insert(n, t);
++            }
++        }
++        for l in page["logs"].as_array().into_iter().flatten() {
++            let topics: Vec<String> = match l["topics"].as_array() {
++                Some(a) => a
++                    .iter()
++                    .filter_map(|t| t.as_str())
++                    .map(str::to_lowercase)
++                    .collect(),
++                None => (0..4)
++                    .filter_map(|i| l[format!("topic{i}")].as_str())
++                    .map(str::to_lowercase)
++                    .collect(),
++            };
++            let data = hex::decode(l["data"].as_str().unwrap_or("").trim_start_matches("0x"))?;
++            let block =
++                qty(&l["block_number"]).ok_or_else(|| anyhow!("log without block_number"))?;
++            let idx = qty(&l["log_index"]).ok_or_else(|| anyhow!("log without log_index"))?;
++            logs.push((
++                Log {
++                    block,
++                    idx,
++                    topics,
++                    data,
++                },
++                block,
++            ));
++        }
++    }
++    let next = qty(&resp["next_block"]).ok_or_else(|| anyhow!("no next_block"))?;
++    let out = logs
++        .into_iter()
++        .map(|(l, b)| {
++            ts.get(&b)
++                .map(|t| (l, *t))
++                .ok_or_else(|| anyhow!("no timestamp for block {b}"))
++        })
++        .collect::<Result<Vec<_>>>()?;
++    Ok((out, next))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn missing_block_timestamp_is_an_error() {
++        let resp = serde_json::json!({
++            "data": [{
++                "blocks": [],
++                "logs": [{"block_number": 7, "log_index": 0, "data": "0x", "topics": []}]
++            }],
++            "next_block": 8
++        });
++        let err = parse_response(&resp).unwrap_err().to_string();
++        assert!(err.contains("no timestamp for block 7"), "{err}");
++    }
++
++    #[test]
++    fn v4_swap_words_decode() {
++        let mut d = vec![0u8; 32 * 6];
++        d[32 * 2 + 16..32 * 3].copy_from_slice(&(1u128 << 96).to_be_bytes());
++        d[32 * 3 + 16..32 * 4].copy_from_slice(&5u128.to_be_bytes());
++        d[32 * 4..32 * 4 + 16].fill(0xff);
++        d[32 * 4 + 16..32 * 5].copy_from_slice(&(-7i128).to_be_bytes());
++        let (sqrt, liq, tick) = parse_v4_swap(&d).unwrap();
++        assert_eq!((sqrt, liq, tick), (1 << 96, 5, -7));
++    }
++}
+diff --git a/src/idx_splice.rs b/src/idx_splice.rs
+index 8e26df2..856550b 100644
+--- a/src/idx_splice.rs
++++ b/src/idx_splice.rs
+@@ -6,16 +6,16 @@
+ //! outside the inserted spans. Nothing is removed, re-timestamped or rewritten.
+ //!
+ //! Inserted rows are downsampled to a bounded cadence: at least `min_step_ms`
+-//! between inserted rows (200 ms = 5 rec/s by default) and at most
+-//! `max_per_sec` rows in any rolling second. Timestamps stay strictly
+-//! monotonic because every insertion is strictly between its two bracketing
+-//! existing records.
++//! between inserted rows and against both bracketing records (200 ms = 5 rec/s
++//! by default) and at most `max_per_sec` rows in any rolling second. Timestamps
++//! stay strictly monotonic because every insertion is strictly inside its two
++//! bracketing existing records.
+ //!
+-//! [`FLAG_ONCHAIN_BASIS`] tags each inserted row as an on-chain-basis backfill
+-//! (INDEX flag bit 2; reserved in the Index flag space, distinct from the
+-//! Bar-space synthetic-brick bit — `Index.flags` is never copied into
+-//! `Bar.flags`). [`FLAG_HISTORICAL_BACKFILL`] and [`FLAG_NO_BOOK`] are set too:
+-//! the record was not produced live and no real order book backs its bid/ask.
++//! Provenance is `FLAG_HISTORICAL_BACKFILL | FLAG_NO_BOOK`. There is no free
++//! `Index.flags` bit: all eight are assigned (0 heartbeat, 1 backfill,
++//! 2 REAFFIRM, 3 conf-freshness, 4 healed, 5 no-book, 6 conf-active,
++//! 7 composed), so this tool invents none. A spare header field
++//! (`MitchHeader._reserved`) would be the place for a distinct source tag.
+ use anyhow::{bail, Result};
+ use mitch::common::message_type;
+ use mitch::header::MitchHeader;
+@@ -25,19 +25,17 @@ use nxr_sdk::shard::{
+     ts_ms_to_utc_date, ShardRecord, FLAG_HISTORICAL_BACKFILL, FLAG_NO_BOOK,
+ };
+ 
+-pub const RECORD_BYTES: usize = 56;
+-
+-/// `Index.flags` bit 2: this row is an on-chain-basis backfill (a wrapper
+-/// basis read from pool swaps over the stored underlying series). Free in the
+-/// Index flag space; Bar-space bit 2 is `FLAG_RENKO_SYNTHETIC_BRICK` and bar
+-/// builders never copy index flags.
+-pub const FLAG_ONCHAIN_BASIS: u8 = 0b0000_0100;
++pub const RECORD_BYTES: usize = core::mem::size_of::<IndexRecord>();
++pub const MIN_STEP_MS: i64 = 200;
++pub const MAX_PER_SEC: u32 = 5;
++/// The owner only wants gaps longer than a minute filled.
++pub const MIN_GAP_MS: i64 = 60_000;
+ 
+ #[derive(Debug, Clone, Copy)]
+ pub struct SpliceParams {
+     /// Only gaps strictly longer than this (milliseconds) may be filled.
+     pub gap_ms: i64,
+-    /// Minimum spacing between inserted rows (milliseconds).
++    /// Minimum spacing between inserted rows and against bracket records (ms).
+     pub min_step_ms: i64,
+     /// Maximum inserted rows in any rolling second.
+     pub max_per_sec: u32,
+@@ -46,18 +44,33 @@ pub struct SpliceParams {
+ impl Default for SpliceParams {
+     fn default() -> Self {
+         Self {
+-            gap_ms: 1_000,
+-            min_step_ms: 200,
+-            max_per_sec: 5,
++            gap_ms: MIN_GAP_MS,
++            min_step_ms: MIN_STEP_MS,
++            max_per_sec: MAX_PER_SEC,
+         }
+     }
+ }
+ 
++impl SpliceParams {
++    /// Hard invariants: refuse configurations that would break the cadence
++    /// contract or fill short gaps.
++    pub fn validate(&self) -> Result<()> {
++        if self.min_step_ms < MIN_STEP_MS {
++            bail!("min_step_ms {} < hard minimum {MIN_STEP_MS}", self.min_step_ms);
++        }
++        if self.max_per_sec == 0 || self.max_per_sec > MAX_PER_SEC {
++            bail!("max_per_sec {} outside 1..={MAX_PER_SEC}", self.max_per_sec);
++        }
++        if self.gap_ms < MIN_GAP_MS {
++            bail!("gap_ms {} < hard minimum {MIN_GAP_MS} (only gaps > 60 s)", self.gap_ms);
++        }
++        Ok(())
++    }
++}
++
+ #[derive(Debug, Clone, Default)]
+ pub struct GapSpan {
+-    /// Existing record immediately before the gap (epoch ms).
+     pub from_ms: i64,
+-    /// Existing record immediately after the gap (epoch ms).
+     pub to_ms: i64,
+     pub inserted: usize,
+ }
+@@ -71,7 +84,7 @@ pub struct SpliceDiff {
+     /// Gaps that received at least one record.
+     pub spans_filled: usize,
+     pub inserted: usize,
+-    /// Candidates outside every eligible gap (or with a non-monotonic ts).
++    /// Candidates with a timestamp outside every eligible gap.
+     pub dropped_outside: usize,
+     /// Candidates inside a gap but rejected by the cadence caps.
+     pub dropped_cadence: usize,
+@@ -102,14 +115,10 @@ fn rec_ts(r: &IndexRecord) -> i64 {
+ }
+ 
+ fn tagged(mut r: IndexRecord) -> IndexRecord {
+-    r.index.flags |= FLAG_HISTORICAL_BACKFILL | FLAG_NO_BOOK | FLAG_ONCHAIN_BASIS;
++    r.index.flags |= FLAG_HISTORICAL_BACKFILL | FLAG_NO_BOOK;
+     let mts = from_epoch_ms(rec_ts(&r));
+-    let mut h = MitchHeader::new(
+-        message_type::INDEX,
+-        r.header.provider_id(),
+-        mts,
+-        r.header.count.max(1),
+-    );
++    // One 40-byte body per record: never inherit a multi-body count.
++    let mut h = MitchHeader::new(message_type::INDEX, r.header.provider_id(), mts, 1);
+     h.set_sequence(0);
+     r.header = h;
+     r
+@@ -117,17 +126,15 @@ fn tagged(mut r: IndexRecord) -> IndexRecord {
+ 
+ /// Splice candidates into `existing`. Returns the output bytes and a diff.
+ ///
+-/// `existing` must be a whole number of records in strictly increasing ts
+-/// order; otherwise this refuses (sorting would rewrite bytes outside a hole).
+-/// A shard with no eligible gap is a byte-identical no-op.
++/// Refuses: params outside the hard invariants, an unaligned/unsorted shard, a
++/// shard that mixes tickers or UTC days, and a candidate outside the shard's
++/// ticker/day. A shard with no eligible gap is a byte-identical no-op.
+ pub fn splice(
+     existing: &[u8],
+     candidates: &[u8],
+     params: SpliceParams,
+ ) -> Result<(Vec<u8>, SpliceDiff)> {
+-    if params.gap_ms < 0 || params.min_step_ms <= 0 || params.max_per_sec == 0 {
+-        bail!("invalid splice params: {params:?}");
+-    }
++    params.validate()?;
+     let ex = recs(existing)?;
+     let mut cand = recs(candidates)?;
+     let mut diff = SpliceDiff {
+@@ -136,8 +143,22 @@ pub fn splice(
+         ..Default::default()
+     };
+     if ex.is_empty() {
++        if !cand.is_empty() {
++            bail!("empty shard: cannot validate candidate ticker/day");
++        }
+         return Ok((existing.to_vec(), diff));
+     }
++    let ticker = ex[0].index.ticker;
++    let day = ts_ms_to_utc_date(rec_ts(&ex[0]));
++    for r in &ex {
++        if r.index.ticker != ticker {
++            let got = r.index.ticker;
++            bail!("shard mixes tickers: {ticker} then {got}; refusing to splice");
++        }
++        if ts_ms_to_utc_date(rec_ts(r)) != day {
++            bail!("shard straddles UTC days; refusing to splice a non-day shard");
++        }
++    }
+     for w in ex.windows(2) {
+         if rec_ts(&w[1]) <= rec_ts(&w[0]) {
+             bail!(
+@@ -147,10 +168,23 @@ pub fn splice(
+             );
+         }
+     }
++    for c in &cand {
++        if c.index.ticker != ticker {
++            let got = c.index.ticker;
++            bail!("candidate ticker {got} does not match shard ticker {ticker}");
++        }
++        if ts_ms_to_utc_date(rec_ts(c)) != day {
++            bail!(
++                "candidate ts {} is not on shard day {day}",
++                rec_ts(c)
++            );
++        }
++    }
+     cand.sort_by_key(rec_ts);
+     let cand_ts: Vec<i64> = cand.iter().map(rec_ts).collect();
+ 
+     let mut out: Vec<u8> = Vec::with_capacity(existing.len() + cand.len() * RECORD_BYTES);
++    let mut in_gap = 0usize;
+     for i in 0..ex.len() {
+         // Existing bytes verbatim: identity outside inserted spans.
+         out.extend_from_slice(&existing[i * RECORD_BYTES..(i + 1) * RECORD_BYTES]);
+@@ -163,15 +197,22 @@ pub fn splice(
+         diff.gaps += 1;
+         let lo = cand_ts.partition_point(|&t| t <= a);
+         let hi = cand_ts.partition_point(|&t| t < b);
++        in_gap += hi - lo;
+         let mut span = GapSpan {
+             from_ms: a,
+             to_ms: b,
+             inserted: 0,
+         };
+-        let mut last: Option<i64> = None;
++        // Spacing is enforced against the bracketing records too, so the first
++        // insert is never a+1 ms and the last never b-1 ms.
++        let mut last: Option<i64> = Some(a);
+         let mut window: std::collections::VecDeque<i64> = Default::default();
+         for c in &cand[lo..hi] {
+             let t = rec_ts(c);
++            if b - t < params.min_step_ms {
++                diff.dropped_cadence += 1;
++                continue;
++            }
+             if let Some(l) = last {
+                 if t - l < params.min_step_ms {
+                     diff.dropped_cadence += 1;
+@@ -194,21 +235,8 @@ pub fn splice(
+         if span.inserted > 0 {
+             diff.spans_filled += 1;
+             diff.spans.push(span);
+-        } else {
+-            diff.dropped_outside += hi - lo;
+         }
+     }
+-    // Candidates that landed in no eligible gap at all.
+-    let in_gap: usize = ex
+-        .windows(2)
+-        .filter(|w| rec_ts(&w[1]) - rec_ts(&w[0]) > params.gap_ms)
+-        .map(|w| {
+-            let (a, b) = (rec_ts(&w[0]), rec_ts(&w[1]));
+-            let lo = cand_ts.partition_point(|&t| t <= a);
+-            let hi = cand_ts.partition_point(|&t| t < b);
+-            hi - lo
+-        })
+-        .sum();
+     diff.dropped_outside = cand.len().saturating_sub(in_gap);
+     Ok((out, diff))
+ }
+@@ -222,12 +250,7 @@ mod tests {
+     const BASE_MS: i64 = 1_800_000_000_000;
+ 
+     fn rec(ts: i64, mid: f64) -> IndexRecord {
+-        let h = MitchHeader::new(
+-            message_type::INDEX,
+-            0,
+-            from_epoch_ms(ts),
+-            1,
+-        );
++        let h = MitchHeader::new(message_type::INDEX, 0, from_epoch_ms(ts), 1);
+         IndexRecord::new(
+             h,
+             Index {
+@@ -247,7 +270,9 @@ mod tests {
+     }
+ 
+     fn bytes(recs: &[IndexRecord]) -> Vec<u8> {
+-        recs.iter().flat_map(|r| bytemuck::bytes_of(r).to_vec()).collect()
++        recs.iter()
++            .flat_map(|r| bytemuck::bytes_of(r).to_vec())
++            .collect()
+     }
+ 
+     fn day_with_hole() -> (Vec<u8>, Vec<u8>) {
+@@ -257,21 +282,19 @@ mod tests {
+             ex.push(rec(t, 100.0));
+             t += 200;
+         }
+-        // 10 s hole
+         let hole_start = t;
+-        t += 10_000;
++        t += 120_000; // 2 min hole
+         for _ in 0..10 {
+             ex.push(rec(t, 101.0));
+             t += 200;
+         }
+-        // candidates every 200 ms across the hole, plus outside it
+         let mut cand = vec![];
+         let mut c = hole_start;
+-        while c < hole_start + 10_000 {
++        while c < hole_start + 120_000 {
+             cand.push(rec(c, 100.5));
+             c += 200;
+         }
+-        cand.push(rec(hole_start + 10_500, 999.0)); // in second gap? no next record within threshold
++        cand.push(rec(hole_start + 130_000, 999.0)); // outside any gap
+         (bytes(&ex), bytes(&cand))
+     }
+ 
+@@ -282,13 +305,14 @@ mod tests {
+         assert_eq!(d.gaps, 1);
+         assert_eq!(d.spans_filled, 1);
+         assert_eq!(d.inserted, d.spans[0].inserted);
+-        assert!(d.inserted >= 45 && d.inserted <= 50, "inserted {}", d.inserted);
++        assert!(d.inserted >= 590 && d.inserted <= 600, "inserted {}", d.inserted);
++        assert_eq!(d.dropped_cadence, 0);
++        assert_eq!(d.dropped_outside, 1);
+ 
+-        // Rebuild the original by removing every tagged (inserted) record.
+         let out_recs = recs(&out).unwrap();
+         let rebuilt: Vec<u8> = out_recs
+             .iter()
+-            .filter(|r| r.index.flags & FLAG_ONCHAIN_BASIS == 0)
++            .filter(|r| r.index.flags & FLAG_HISTORICAL_BACKFILL == 0)
+             .flat_map(|r| bytemuck::bytes_of(r).to_vec())
+             .collect();
+         assert_eq!(rebuilt, ex, "existing records must be byte-identical");
+@@ -306,12 +330,16 @@ mod tests {
+         let inserted: Vec<i64> = recs(&out)
+             .unwrap()
+             .iter()
+-            .filter(|r| r.index.flags & FLAG_ONCHAIN_BASIS != 0)
++            .filter(|r| r.index.flags & FLAG_HISTORICAL_BACKFILL != 0)
+             .map(rec_ts)
+             .collect();
+         for w in inserted.windows(2) {
+             assert!(w[1] - w[0] >= 200, "cadence under 200 ms: {}", w[1] - w[0]);
+         }
++        // Against both brackets too.
++        let ex_ts: Vec<i64> = recs(&ex).unwrap().iter().map(rec_ts).collect();
++        assert!(inserted[0] - ex_ts[9] >= 200);
++        assert!(ex_ts[10] - *inserted.last().unwrap() >= 200);
+         for i in 0..inserted.len() {
+             let n = inserted[i..].iter().filter(|&&t| t - inserted[i] < 1_000).count();
+             assert!(n <= 5, "{n} inserted records in one second");
+@@ -340,4 +368,41 @@ mod tests {
+         let err = splice(&ex, &[], SpliceParams::default()).unwrap_err();
+         assert!(err.to_string().contains("strictly increasing"), "{err}");
+     }
++
++    #[test]
++    fn refuses_params_outside_hard_invariants() {
++        let ex = bytes(&[rec(BASE_MS, 1.0)]);
++        for p in [
++            SpliceParams { min_step_ms: 1, ..Default::default() },
++            SpliceParams { max_per_sec: 6, ..Default::default() },
++            SpliceParams { gap_ms: 1000, ..Default::default() },
++        ] {
++            assert!(splice(&ex, &[], p).is_err());
++        }
++    }
++
++    #[test]
++    fn refuses_foreign_candidate_ticker_or_day() {
++        let ex = bytes(&[rec(BASE_MS, 1.0), rec(BASE_MS + 120_000, 1.0)]);
++        let mut wrong = rec(BASE_MS + 1_000, 1.0);
++        wrong.index.ticker = 7;
++        let err = splice(&ex, &bytes(&[wrong]), SpliceParams::default()).unwrap_err();
++        assert!(err.to_string().contains("does not match shard ticker"), "{err}");
++        let next_day = rec(BASE_MS + 86_400_000, 1.0);
++        let err = splice(&ex, &bytes(&[next_day]), SpliceParams::default()).unwrap_err();
++        assert!(err.to_string().contains("not on shard day"), "{err}");
++    }
++
++    #[test]
++    fn sets_count_one_and_backfill_flags() {
++        let (ex, cand) = day_with_hole();
++        let (out, _) = splice(&ex, &cand, SpliceParams::default()).unwrap();
++        for r in recs(&out).unwrap() {
++            if r.index.flags & FLAG_HISTORICAL_BACKFILL != 0 {
++                assert_eq!(r.header.count, 1);
++                assert_ne!(r.index.flags & FLAG_NO_BOOK, 0);
++                assert_eq!(r.index.flags & 0b0000_0100, 0, "REAFFIRM must stay clear");
++            }
++        }
++    }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index f82c87a..80e1300 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,6 +1,7 @@
+ pub mod bar_construction;
+ pub mod basis;
+ pub mod cli;
++pub mod evm_swap;
+ pub mod idx_heal;
+ pub mod idx_splice;
+ pub mod seam;
+-- 
+2.50.1 (Apple Git-155)
+

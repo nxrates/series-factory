@@ -1,0 +1,2529 @@
+From fd9c502a94b8666b9a337b21b734f87bcaeb179a Mon Sep 17 00:00:00 2001
+From: Paul de Renty <paul@nxrates.com>
+Date: Tue, 1 Dec 2026 00:28:16 +0700
+Subject: [PATCH 1/5] feat: downsample-idx, backfill at stored cadence
+
+---
+ Cargo.toml                |   4 +-
+ README.md                 |   2 +-
+ src/bin/backfill_all.rs   |  13 +-
+ src/bin/downsample_idx.rs | 405 +++++++++++++++++
+ src/bin/resample_idx.rs   | 900 --------------------------------------
+ 5 files changed, 416 insertions(+), 908 deletions(-)
+ create mode 100644 src/bin/downsample_idx.rs
+ delete mode 100644 src/bin/resample_idx.rs
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 7734b8b..f397cc8 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -44,8 +44,8 @@ name = "vol-from-s10"
+ path = "src/bin/vol_from_s10.rs"
+ 
+ [[bin]]
+-name = "resample-idx"
+-path = "src/bin/resample_idx.rs"
++name = "downsample-idx"
++path = "src/bin/downsample_idx.rs"
+ 
+ [[bin]]
+ name = "nxr-calibrate"
+diff --git a/README.md b/README.md
+index 2eb300f..5ed9216 100644
+--- a/README.md
++++ b/README.md
+@@ -108,7 +108,7 @@ Every new symbol, leg or source needs >= 7 d of history in the rollout (`docs/in
+ | `data-quality-audit` | Per-ticker PASS/FAIL certifier: zero unexplained gaps, microstructure invariants, statistical fingerprint |
+ | `renko-continuity-check` | Cross-shard brick continuity, bricks/day median and MAD, s10 grid continuity |
+ | `live-latency-audit` | Wall-clock lag of live shard tips vs SLA budgets |
+-| `resample-idx` | Down-sample `.idx` shards to a coarser cadence (last-in-bucket, e.g. 100 ms to 200 ms) |
++| `downsample-idx` | Rewrite closed-day `.idx` shards to the stored cadence (`network.storage_interval_ms`), the live writer's rule; staged, verified, never in place |
+ | `migrate-to-sharded` | One-time migration of flat/composite legacy layouts into the MITCH-ID daily-sharded layout |
+ | `heal-idx` | Repair sharded `.idx` in place: sort, resample, re-shard |
+ 
+diff --git a/src/bin/backfill_all.rs b/src/bin/backfill_all.rs
+index 7af9a80..07a70cb 100644
+--- a/src/bin/backfill_all.rs
++++ b/src/bin/backfill_all.rs
+@@ -966,16 +966,19 @@ fn run_ticker(ctx: &PlanCtx, ticker: &str) -> TickerReport {
+ 
+     let mut steps_out: Vec<StepReport> = Vec::new();
+     let cfg = ctx.args.config.to_string_lossy().to_string();
+-    // Aggregation cadence — SINGLE source of truth: network.aggregation_interval_ms
+-    // (the exact value the live aggregator runs at, 200ms = 5Hz). Historical
+-    // backfill MUST use the identical cadence for both the per-provider
++    // Stored cadence — SINGLE source of truth: network.storage_interval_ms over
++    // network.aggregation_interval_ms (what the live writer keeps on disk,
++    // 200 ms). Historical backfill MUST use it for both the per-provider
+     // (ticks-to-idx) and composite (merge-idx) TDWAP, else the rebuilt .idx is
+     // denser than live and renko bpd calibrates off by the cadence ratio
+     // (the 100ms/10Hz hardcode produced ~2× the target median).
+     let cycle_ms = nxr_sdk::pipeline_config::PipelineYml::load(&ctx.args.config)
+         .ok()
+-        .and_then(|y| y.network.aggregation_interval_ms)
+-        .unwrap_or(200)
++        .map(|y| {
++            let agg = y.network.aggregation_interval_ms.unwrap_or(nxr_sdk::config::DEFAULT_AGGREGATION_INTERVAL_MS);
++            nxr_sdk::config::check_storage_interval_ms(y.network.storage_interval_ms, agg)
++        })
++        .unwrap_or(nxr_sdk::config::DEFAULT_STORAGE_INTERVAL_MS)
+         .to_string();
+     let out_dir = &ctx.args.out_dir;
+     // Sharded paths — MITCH-ID keyed (canonical).
+diff --git a/src/bin/downsample_idx.rs b/src/bin/downsample_idx.rs
+new file mode 100644
+index 0000000..d54606a
+--- /dev/null
++++ b/src/bin/downsample_idx.rs
+@@ -0,0 +1,405 @@
++//! Rewrite CLOSED-day `.idx` shards to the stored cadence
++//! (`network.storage_interval_ms`), keeping exactly what the live writer keeps
++//! when its rows run faster than it stores (core `Aggregator::storage_due`).
++//!
++//! # Rule (per day, per ticker; S = `--interval-ms`, t = `--tick-ms`)
++//!
++//! The live writer stores on the first row of each wall-clock bucket
++//! `[kS, (k+1)S)`, i.e. at `kS + j`, `0 <= j < t`, and stores each id's LATEST
++//! row since the previous storing row, stamped at the storing row. Offline:
++//!
++//! - window `k` = source records with `ts` in `[kS + t - S, kS + t)`: the rows
++//!   since the last storing instant, up to and including this one;
++//! - candidate = the LAST record of a non-empty window, stamped
++//!   `max(ts, kS)`: a row on the storing tick keeps its own stamp, an earlier
++//!   one takes the instant it would have been stored at;
++//! - its `FLAG_HEARTBEAT_SENTINEL` bit is cleared, and it goes through the
++//!   writer's own `nxr_sdk::shard::DeltaGate` (first of day forced): kept when
++//!   bid, ask, vbid, vask or ci moved, re-flagged as a sentinel when unchanged
++//!   for 60 s, dropped otherwise;
++//! - an empty window stores nothing (the source never goes 60 s without a
++//!   record while its writer is alive, so a sentinel never bridges an outage);
++//! - a candidate stamped past the day's end belongs to the next day's first
++//!   storing tick and is dropped here (that day keeps its own first record).
++//!
++//! Bodies are copied verbatim (confidence and its encoding flags travel with
++//! them); no provenance bit is added: the output is what a live writer at this
++//! cadence writes. Idempotent: a shard already at the cadence comes back
++//! byte-identical and is reported `UNCHANGED`.
++//!
++//! # Safety
++//!
++//! - Closed days only (`date < (now - 1 h)` UTC): the live writer owns today
++//!   and takes late frames into yesterday until ~00:30.
++//! - Never writes the input in place. Stage mode writes `<out-dir>/<id>/<date>.idx`
++//!   (tmp + rename), `--out-dir` must lie outside `--input-dir`.
++//! - Every staged shard is verified before it is written: strictly increasing
++//!   ts inside the day, every stamp on a storing instant, every body a source
++//!   body, and at every storing instant the stored 5-field state equals the
++//!   source state (spot equality); count never above the source's.
++//! - `--install` recomputes from the CURRENT input and installs only when the
++//!   staged bytes are identical to that result (so the source did not move
++//!   since staging): original copied to `--backup-dir/<id>/<date>.idx` (or
++//!   `--no-backup`), staged bytes written beside it as `<date>.idx.tmp`, fsync,
++//!   renamed over it; the ticker's `manifest.json` entry is re-read and
++//!   upserted right before its write. Do not install within 5 min of 00:00 UTC
++//!   (the live writer rewrites manifests at rotation) or while a shard-writing
++//!   Job runs.
++//!
++//! ```sh
++//! downsample-idx --input-dir /data/indexes --out-dir /data/reports/ds200/indexes \
++//!     --from 2026-11-28 --to 2026-11-30 [--ticker ID].. [--interval-ms 200 --tick-ms 50]
++//! downsample-idx ... --install --backup-dir /data/reports/ds200/backup   # or --no-backup
++//! ```
++//! Prints one TSV row per shard (`id date status in_n out_n in_bytes out_bytes`)
++//! and a total; exit 1 if any shard failed.
++
++use anyhow::{ensure, Context, Result};
++use clap::Parser;
++use mitch::timestamp::from_epoch_ms;
++use nxr_sdk::ipc::record::IndexRecord;
++use nxr_sdk::shard::{self, DeltaGate, ShardRecord, FLAG_HEARTBEAT_SENTINEL, MS_PER_DAY};
++use std::fs;
++use std::path::{Path, PathBuf};
++
++#[derive(Parser, Debug)]
++#[command(about = "Rewrite closed-day .idx shards to the stored cadence (staged, verified).")]
++struct Args {
++    /// `indexes/` root holding `<ticker_id>/<YYYY-MM-DD>.idx`. Read-only unless `--install`.
++    #[arg(long)]
++    input_dir: PathBuf,
++    /// Staging `indexes/` root for the rewritten shards (outside `--input-dir`).
++    #[arg(long)]
++    out_dir: PathBuf,
++    /// First UTC day (YYYY-MM-DD).
++    #[arg(long)]
++    from: String,
++    /// Last UTC day, inclusive; must be closed.
++    #[arg(long)]
++    to: String,
++    /// Stored cadence (`network.storage_interval_ms`).
++    #[arg(long, default_value_t = 200)]
++    interval_ms: i64,
++    /// Row spacing the source was written at (`network.aggregation_interval_ms`).
++    #[arg(long, default_value_t = 50)]
++    tick_ms: i64,
++    /// Only these MITCH ids (default: every ticker dir).
++    #[arg(long)]
++    ticker: Vec<u64>,
++    /// Install staged shards over the input (see module doc).
++    #[arg(long)]
++    install: bool,
++    /// `--install`: keep each original here first.
++    #[arg(long)]
++    backup_dir: Option<PathBuf>,
++    /// `--install` without a backup (the space comes back at once).
++    #[arg(long)]
++    no_backup: bool,
++}
++
++fn main() -> Result<()> {
++    nxr_sdk::logging::init("info");
++    let a = Args::parse();
++    // Even ms: a MITCH tick is 16 us, so only an even ms restamps exactly.
++    ensure!(a.tick_ms > 0 && a.tick_ms % 2 == 0 && a.interval_ms >= a.tick_ms && a.interval_ms % a.tick_ms == 0,
++        "--interval-ms must be a multiple of an even --tick-ms");
++    ensure!(!a.install || (a.backup_dir.is_some() != a.no_backup), "--install needs exactly one of --backup-dir, --no-backup");
++    let input = fs::canonicalize(&a.input_dir).with_context(|| a.input_dir.display().to_string())?;
++    fs::create_dir_all(&a.out_dir)?;
++    let out = fs::canonicalize(&a.out_dir)?;
++    ensure!(!out.starts_with(&input) && !input.starts_with(&out), "--out-dir and --input-dir must not nest");
++    if let Some(b) = &a.backup_dir {
++        fs::create_dir_all(b)?;
++        let b = fs::canonicalize(b)?;
++        ensure!(!b.starts_with(&input) && !b.starts_with(&out) && !out.starts_with(&b),
++            "--backup-dir must lie outside --input-dir and --out-dir");
++    }
++    let (from, to) = (shard::parse_utc_date(&a.from)?, shard::parse_utc_date(&a.to)?);
++    let closed = shard::ts_ms_to_utc_date(nxr_sdk::now_ms() as i64 - 3_600_000);
++    ensure!(from <= to && to < closed, "--to must be a closed day (< {closed})");
++
++    let ids: Vec<u64> = if a.ticker.is_empty() {
++        let mut v: Vec<u64> = fs::read_dir(&input)?
++            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
++            .collect();
++        v.sort_unstable();
++        v
++    } else {
++        a.ticker.clone()
++    };
++    let (mut fail, mut bytes_in, mut bytes_out) = (0u64, 0u64, 0u64);
++    for id in ids {
++        for date in shard::day_range_inclusive(from, to) {
++            let src = shard::shard_path(&input.join(id.to_string()), date, "idx");
++            if !src.exists() {
++                continue;
++            }
++            let staged = shard::shard_path(&out.join(id.to_string()), date, "idx");
++            match run_one(&a, id, date, &src, &staged) {
++                Ok((status, n_in, n_out)) => {
++                    bytes_in += n_in as u64 * REC as u64;
++                    bytes_out += n_out as u64 * REC as u64;
++                    println!("{id}\t{date}\t{status}\t{n_in}\t{n_out}\t{}\t{}", n_in * REC, n_out * REC);
++                }
++                Err(e) => {
++                    fail += 1;
++                    println!("{id}\t{date}\tFAIL\t{e:#}");
++                }
++            }
++        }
++    }
++    println!("TOTAL\tin_bytes={bytes_in}\tout_bytes={bytes_out}\treclaim_bytes={}\tfailed={fail}", bytes_in - bytes_out);
++    if fail > 0 {
++        std::process::exit(1);
++    }
++    Ok(())
++}
++
++const REC: usize = std::mem::size_of::<IndexRecord>();
++
++fn run_one(a: &Args, id: u64, date: chrono::NaiveDate, src: &Path, staged: &Path) -> Result<(&'static str, usize, usize)> {
++    let bytes = fs::read(src)?;
++    ensure!(bytes.len() % REC == 0, "torn shard: {} bytes", bytes.len());
++    let recs: &[IndexRecord] = bytemuck::cast_slice(&bytes);
++    let day = shard::day_start_ms(date);
++    let out = downsample(recs, day, a.interval_ms, a.tick_ms)?;
++    verify(recs, &out, day, a.interval_ms, a.tick_ms)?;
++    let out_bytes: &[u8] = bytemuck::cast_slice(&out);
++    if out_bytes == bytes.as_slice() {
++        // An install killed between the shard and its manifest heals here.
++        if a.install {
++            refresh_manifest(src, date)?;
++        }
++        return Ok(("UNCHANGED", recs.len(), out.len()));
++    }
++    if !a.install {
++        shard::write_shard_atomic(staged, out_bytes)?;
++        return Ok(("STAGED", recs.len(), out.len()));
++    }
++    let have = fs::read(staged).with_context(|| format!("no staged shard {}", staged.display()))?;
++    ensure!(have == out_bytes, "staged shard differs from a fresh downsample of the live one: re-stage");
++    if let Some(b) = &a.backup_dir {
++        let dst = shard::shard_path(&b.join(id.to_string()), date, "idx");
++        if dst.exists() {
++            ensure!(fs::read(&dst)? == bytes, "backup {} exists with other bytes", dst.display());
++        } else {
++            shard::write_shard_atomic(&dst, &bytes)?;
++        }
++    }
++    shard::write_shard_atomic(src, out_bytes)?;
++    refresh_manifest(src, date)?;
++    Ok(("INSTALLED", recs.len(), out.len()))
++}
++
++/// Re-read the ticker's live manifest and upsert this day's entry when it
++/// does not describe the shard on disk. No manifest: nothing to keep in step.
++fn refresh_manifest(src: &Path, date: chrono::NaiveDate) -> Result<()> {
++    let mpath = shard::manifest_path(src.parent().context("shard parent")?);
++    if let Some(mut m) = shard::read_manifest(&mpath)? {
++        let e = shard::shard_entry::<IndexRecord>(date, src)?;
++        if !m.shards.iter().any(|x| x.date == e.date && x.sha256 == e.sha256) {
++            m.upsert(e);
++            shard::write_manifest(&mpath, &m)?;
++        }
++    }
++    Ok(())
++}
++
++/// Storing instant `kS` whose window `[kS + t - S, kS + t)` holds `ts`.
++fn storing_instant(ts: i64, s: i64, t: i64) -> i64 {
++    ((ts - t).div_euclid(s) + 1) * s
++}
++
++/// The day's stored rows (module doc). `src` must be one day's shard, ts non-decreasing.
++fn downsample(src: &[IndexRecord], day: i64, s: i64, t: i64) -> Result<Vec<IndexRecord>> {
++    let day_end = day + MS_PER_DAY;
++    let mut prev = day;
++    for r in src {
++        let ts = r.shard_ts_ms();
++        ensure!(ts >= prev && ts < day_end, "ts {ts} out of order or outside the day");
++        prev = ts;
++    }
++    let mut gate = DeltaGate::default();
++    let mut out = Vec::with_capacity(src.len() / (s / t) as usize + 1);
++    let mut i = 0;
++    while i < src.len() {
++        let k = storing_instant(src[i].shard_ts_ms(), s, t);
++        let mut j = i;
++        while j + 1 < src.len() && src[j + 1].shard_ts_ms() < k + t {
++            j += 1;
++        }
++        i = j + 1;
++        let mut c = src[j];
++        let ts = c.shard_ts_ms();
++        if ts < k {
++            if k >= day_end {
++                break;
++            }
++            let mut h = c.header;
++            h.set_timestamp(from_epoch_ms(k));
++            c.header = h;
++        }
++        let flags = c.index.flags & !FLAG_HEARTBEAT_SENTINEL;
++        c.index.flags = flags;
++        if let Some(w) = gate.decide(&c, out.is_empty()) {
++            gate.commit(&w);
++            out.push(w);
++        }
++    }
++    Ok(out)
++}
++
++fn state(r: &IndexRecord) -> (f64, f64, u32, u32, u16) {
++    let i = r.index;
++    (i.bid, i.ask, i.vbid, i.vask, i.ci)
++}
++
++fn body(r: &IndexRecord) -> [u8; 40] {
++    let mut i = r.index;
++    let flags = i.flags & !FLAG_HEARTBEAT_SENTINEL;
++    i.flags = flags;
++    bytemuck::cast(i)
++}
++
++/// Independent of [`downsample`]'s loop: what any correct output must satisfy.
++fn verify(src: &[IndexRecord], out: &[IndexRecord], day: i64, s: i64, t: i64) -> Result<()> {
++    ensure!(out.len() <= src.len() && out.is_empty() == src.is_empty(), "count {} vs source {}", out.len(), src.len());
++    let mut last = i64::MIN;
++    for r in out {
++        let ts = r.shard_ts_ms();
++        ensure!(ts > last && ts >= day && ts < day + MS_PER_DAY, "stored ts {ts} not strictly increasing inside the day");
++        ensure!(ts.rem_euclid(s) < t, "stored ts {ts} is not on a storing instant");
++        last = ts;
++    }
++    // Two pointers over storing instants: at each one the source's latest body
++    // is the stored latest body (spot equality), and every stored body is that
++    // instant's source body.
++    let (mut o, mut i) = (0usize, 0usize);
++    while i < src.len() {
++        let k = storing_instant(src[i].shard_ts_ms(), s, t);
++        while i + 1 < src.len() && src[i + 1].shard_ts_ms() < k + t {
++            i += 1;
++        }
++        if k >= day + MS_PER_DAY {
++            break;
++        }
++        let mut stored = None;
++        while o < out.len() && out[o].shard_ts_ms() < k + t {
++            ensure!(stored.is_none(), "two stored records for instant {k}");
++            // A sentinel repeats the stored state, and only a sentinel does.
++            let repeat = o.checked_sub(1).is_some_and(|p| state(&out[p]) == state(&out[o]));
++            ensure!(repeat == (out[o].index.flags & FLAG_HEARTBEAT_SENTINEL != 0), "sentinel flag wrong at {k}");
++            stored = Some(out[o]);
++            o += 1;
++        }
++        match stored {
++            Some(r) => ensure!(body(&r) == body(&src[i]), "stored body at {k} is not the source's"),
++            None => {
++                let prior = o.checked_sub(1).map(|p| out[p]).context("no stored record before the first instant")?;
++                ensure!(state(&prior) == state(&src[i]), "state at {k} lost: stored {:?} vs source {:?}", state(&prior), state(&src[i]));
++            }
++        }
++        i += 1;
++    }
++    ensure!(o == out.len(), "{} stored records match no storing instant", out.len() - o);
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use mitch::common::message_type;
++    use mitch::MitchHeader;
++    use nxr_sdk::mitch::Index;
++
++    const DAY: i64 = 1_764_288_000_000; // 2025-11-28 00:00 UTC
++
++    fn rec(ts: i64, bid: f64, flags: u8) -> IndexRecord {
++        let h = MitchHeader::new(message_type::INDEX, 1, from_epoch_ms(ts), 1);
++        let mut i = Index::new(42, bid, bid + 0.1, 0, 0, 0, 0, 100, 2, 0);
++        i.flags = flags;
++        IndexRecord::new(h, i)
++    }
++
++    fn ts_bid(v: &[IndexRecord]) -> Vec<(i64, f64)> {
++        v.iter().map(|r| (r.shard_ts_ms() - DAY, { r.index.bid })).collect()
++    }
++
++    #[test]
++    fn storing_instants_follow_the_live_rule() {
++        // 50 ms rows with ms jitter; storing instants 0, 200, 400. (Test stamps
++    // are even ms: a MITCH tick is 16 us, so an odd ms reads back one lower.)
++        assert_eq!(storing_instant(DAY + 1, 200, 50), DAY);
++        assert_eq!(storing_instant(DAY + 49, 200, 50), DAY);
++        assert_eq!(storing_instant(DAY + 50, 200, 50), DAY + 200);
++        assert_eq!(storing_instant(DAY + 199, 200, 50), DAY + 200);
++        assert_eq!(storing_instant(DAY + 249, 200, 50), DAY + 200);
++    }
++
++    #[test]
++    fn latest_row_per_bucket_stamped_at_its_storing_instant() {
++        let src = [
++            rec(DAY + 2, 1.0, 0),   // the storing row of instant 0: own stamp
++            rec(DAY + 52, 2.0, 0),  // superseded inside window [50, 250)
++            rec(DAY + 102, 3.0, 0),
++            rec(DAY + 202, 3.0, 0), // storing row of 200: latest of its window
++            rec(DAY + 252, 4.0, 0), // superseded inside [250, 450)
++            rec(DAY + 402, 5.0, 0), // storing row of 400
++            rec(DAY + 452, 6.0, 0), // alone in [450, 650): stored at 600
++        ];
++        let out = downsample(&src, DAY, 200, 50).unwrap();
++        assert_eq!(ts_bid(&out), vec![(2, 1.0), (202, 3.0), (402, 5.0), (600, 6.0)]);
++        verify(&src, &out, DAY, 200, 50).unwrap();
++    }
++
++    #[test]
++    fn sentinels_are_recomputed_and_never_bridge_a_gap() {
++        // Quiet for 2 min with source sentinels every 60 s, then a 90 s outage.
++        let src = [
++            rec(DAY + 2, 1.0, 0),
++            rec(DAY + 60_002, 1.0, FLAG_HEARTBEAT_SENTINEL),
++            rec(DAY + 120_002, 1.0, FLAG_HEARTBEAT_SENTINEL),
++            rec(DAY + 210_002, 1.0, 0), // back after the outage, unchanged
++        ];
++        let out = downsample(&src, DAY, 200, 50).unwrap();
++        let flags: Vec<u8> = out.iter().map(|r| r.index.flags).collect();
++        assert_eq!(ts_bid(&out).iter().map(|x| x.0).collect::<Vec<_>>(), vec![2, 60_002, 120_002, 210_002]);
++        assert_eq!(flags, vec![0, FLAG_HEARTBEAT_SENTINEL, FLAG_HEARTBEAT_SENTINEL, FLAG_HEARTBEAT_SENTINEL]);
++        verify(&src, &out, DAY, 200, 50).unwrap();
++    }
++
++    #[test]
++    fn idempotent_and_shrinks_50ms_rows() {
++        // A moving 50 ms series for 10 min: 4 rows per stored row.
++        let src: Vec<IndexRecord> = (0..12_000).map(|k| rec(DAY + 50 * k + 2, 100.0 + k as f64, 0)).collect();
++        let once = downsample(&src, DAY, 200, 50).unwrap();
++        assert_eq!(once.len(), 3_001, "instants 0..=600 000");
++        verify(&src, &once, DAY, 200, 50).unwrap();
++        let twice = downsample(&once, DAY, 200, 50).unwrap();
++        assert_eq!(bytemuck::cast_slice::<_, u8>(&once), bytemuck::cast_slice::<_, u8>(&twice));
++        // A native 200 ms shard (rows on the instants) is left as is.
++        let native: Vec<IndexRecord> = (0..100).map(|k| rec(DAY + 200 * k + 4, k as f64, 0)).collect();
++        assert_eq!(bytemuck::cast_slice::<_, u8>(&downsample(&native, DAY, 200, 50).unwrap()), bytemuck::cast_slice::<_, u8>(&native));
++    }
++
++    #[test]
++    fn verify_catches_a_lost_move_and_bad_input() {
++        let src = [rec(DAY + 2, 1.0, 0), rec(DAY + 52, 2.0, 0)];
++        let bad = [rec(DAY + 2, 1.0, 0)];
++        assert!(verify(&src, &bad, DAY, 200, 50).is_err(), "the move to 2.0 must be stored");
++        let off_grid = [rec(DAY + 2, 1.0, 0), rec(DAY + 120, 2.0, 0)];
++        assert!(verify(&src, &off_grid, DAY, 200, 50).is_err());
++        let unsorted = [rec(DAY + 52, 1.0, 0), rec(DAY + 2, 2.0, 0)];
++        assert!(downsample(&unsorted, DAY, 200, 50).is_err());
++        let next_day = [rec(DAY + MS_PER_DAY + 2, 1.0, 0)];
++        assert!(downsample(&next_day, DAY, 200, 50).is_err());
++    }
++
++    #[test]
++    fn a_tail_past_midnight_is_left_to_the_next_day() {
++        let src = [rec(DAY + 2, 1.0, 0), rec(DAY + MS_PER_DAY - 20, 2.0, 0)];
++        let out = downsample(&src, DAY, 200, 50).unwrap();
++        assert_eq!(ts_bid(&out), vec![(2, 1.0)]);
++        verify(&src, &out, DAY, 200, 50).unwrap();
++    }
++}
+diff --git a/src/bin/resample_idx.rs b/src/bin/resample_idx.rs
+deleted file mode 100644
+index 0fb57bf..0000000
+--- a/src/bin/resample_idx.rs
++++ /dev/null
+@@ -1,900 +0,0 @@
+-//! Down-sample sharded `.idx` AppendLogs from one cadence to a coarser one
+-//! (default 100ms / 10Hz → 200ms / 5Hz) using **last-in-bucket** selection.
+-//!
+-//! # Why (5Hz migration)
+-//!
+-//! NXR shipped a 5Hz (200ms) aggregator. Existing `.idx` history was written
+-//! at 10Hz (100ms; `idx_aggregation_ms: 100` confirmed live). To keep the
+-//! series time-consistent across the cutover seam, historical 100ms shards are
+-//! re-bucketed to 200ms windows. Deploy order is load-bearing: **deploy the
+-//! 5Hz aggregator first** (so new realtime is 200ms), *then* resample history,
+-//! so the join seam is a single cadence on both sides.
+-//!
+-//! # Method: last-in-200ms-bucket (NOT VWAP-merge)
+-//!
+-//! Each output record is the **last (latest-ts) whole input record** whose
+-//! observation ts falls in its 200ms bin (`floor(ts/target_ms)*target_ms`).
+-//! We keep that record **verbatim** (header re-stamped to the bin start; body
+-//! copied byte-for-byte) rather than VWAP-merging the bin's members.
+-//!
+-//! Rationale:
+-//! - A 5Hz aggregator's delta-gate would have emitted the *latest composite
+-//!   state* at each 200ms boundary, not a volume-weighted blend of the two
+-//!   10Hz sub-cycles. Last-in-bucket reproduces that emission exactly.
+-//! - It is the only choice that is **confidence-safe**. The `confidence` byte is
+-//!   flag-gated with THREE states: `FLAG_CONF_ACTIVE` set = packed ticking-leg
+-//!   count + fresh-weight bit (live encoding since 2026-07-25);
+-//!   `FLAG_CONF_FRESHNESS` set = legacy freshness fraction (`byte/255`); neither =
+-//!   legacy active-provider COUNT. A VWAP-style `max`/pool of two confidence bytes
+-//!   is meaningless across those boundaries and could silently produce a value
+-//!   whose flag no longer matches. Copying one whole record keeps `confidence` and
+-//!   its encoding bit traveling together, untouched. See the confidence note below.
+-//! - Volumes/ticks are per-cycle counters on the wire, not flows to be summed:
+-//!   the live 5Hz writer reports the counters of *its* cycle, so preserving the
+-//!   representative record's counters is correct, not summing across sub-cycles.
+-//!
+-//! # Confidence handling (deliberately a NO-OP)
+-//!
+-//! Historical `.idx` records carry the OLD confidence semantics: an integer
+-//! active-provider COUNT (0..~22), with **both** encoding flags clear. The live
+-//! wire semantics (`FLAG_CONF_ACTIVE`: ticking-leg count + fresh-weight bit) and
+-//! the intermediate one (`FLAG_CONF_FRESHNESS`: fraction `byte/255`) are computed
+-//! from per-provider decay state that is **not** persisted in `.idx`. The raw
+-//! decay inputs are gone ⇒ historical liveness is **not recomputable**. The
+-//! honest, correct handling is therefore to **preserve the existing confidence
+-//! byte and whatever encoding flags the source row carried — never to set one**,
+-//! so readers interpret historical rows as legacy counts. The flag-gated reader
+-//! design (`mitch::index` doc, `nxr_sdk::shard::FLAG_CONF_ACTIVE`) is *built* to
+-//! span mixed old/new records exactly this way: only realtime data carries a
+-//! marker. This tool does NOT touch `confidence` or either flag: no fabricated
+-//! liveness. Last-in-bucket copy guarantees this automatically, and
+-//! `verify_invariants` (6) FAILS the run if either marker appears from nowhere.
+-//!
+-//! # Layout (sharded, per-MITCH-ticker)
+-//!
+-//! ```text
+-//! <input_dir>/<ticker_id>/<YYYY-MM-DD>.idx     56B IndexRecord, ts-ascending
+-//! ```
+-//!
+-//! `--input-dir` is the `indexes/` root. We iterate ticker subdirectories (each
+-//! named by its decimal `u64` MITCH id), and within each, every `*.idx` daily
+-//! shard. The ticker id comes from the **directory name** — never from the
+-//! date-stem filename. (The previous flat-layout version parsed `file_stem` as
+-//! `u64`, which on sharded `YYYY-MM-DD.idx` filenames always failed → the
+-//! misroute filter silently disabled. Fixed: id from dir, body-ticker filter
+-//! re-enabled.)
+-//!
+-//! # Idempotency
+-//!
+-//! Each resampled output row is tagged `FLAG_IDX_HEALED` (0x10, the dedicated
+-//! offline-rewrite bit for INDEX rows). On a re-run we **skip any shard already
+-//! fully at target cadence** (median inter-record spacing ≈ target_ms AND every
+-//! record carries `FLAG_IDX_HEALED`) so a second pass is a no-op. Re-bucketing
+-//! an already-200ms shard is also internally stable (one record per bin → same
+-//! output), so idempotency holds even if the skip heuristic is bypassed.
+-//!
+-//! # Marker flag
+-//!
+-//! Output rows OR in `FLAG_IDX_HEALED` (0x10). We deliberately do **not** use
+-//! the old `RESAMPLE_FLAG = 0x04`: 0x04 is `FLAG_RENKO_SYNTHETIC_BRICK` in the
+-//! Bar flag space and reusing it on INDEX rows is the exact collision the
+-//! `heal-idx` migration fixed (healed rows misclassified as synthetic bricks by
+-//! the calibration/vol exclusion). `FLAG_IDX_HEALED` is free in both spaces and
+-//! already means "offline-rewritten INDEX row", which is precisely what this is.
+-//!
+-//! # Usage
+-//!
+-//! ```sh
+-//! resample-idx --input-dir /data/indexes --source-ms 100 --target-ms 200 \
+-//!              [--ticker <id>] [--parallel 2] [--dry-run] [--commit]
+-//! ```
+-//!
+-//! Two phases per shard:
+-//! - Without `--commit`: writes `<shard>.idx.new` beside the original; original
+-//!   untouched (inspect before committing).
+-//! - With `--commit`: after invariants pass, atomic `<shard>.idx → .idx.bak`
+-//!   then `.idx.new → .idx`. `.bak` retained for trivial rollback.
+-//!
+-//! Per-shard invariants are verified before any rename; failures leave the
+-//! original `.idx` untouched and are reported in `resample-report.csv`.
+-
+-use anyhow::{bail, Context, Result};
+-use clap::Parser;
+-use mitch::common::message_type;
+-use mitch::timestamp::{from_epoch_ms, to_epoch_ms};
+-use nxr_sdk::ipc::record::IndexRecord;
+-use nxr_sdk::shard::{self, FLAG_IDX_HEALED};
+-use rayon::prelude::*;
+-use std::fs;
+-use std::io::Write;
+-use std::path::{Path, PathBuf};
+-use tracing::{error, info, warn};
+-
+-#[derive(Parser, Debug)]
+-#[command(
+-    about = "Down-sample sharded MITCH .idx AppendLogs to a coarser cadence (last-in-bucket)."
+-)]
+-struct Args {
+-    /// `indexes/` root containing `<ticker_id>/<YYYY-MM-DD>.idx` shards.
+-    #[arg(long)]
+-    input_dir: PathBuf,
+-
+-    /// Source cadence in milliseconds (existing aggregator emit period).
+-    #[arg(long, default_value = "100")]
+-    source_ms: u64,
+-
+-    /// Target cadence in milliseconds (new aggregator emit period). Must be an
+-    /// integer multiple of `--source-ms`.
+-    #[arg(long, default_value = "200")]
+-    target_ms: u64,
+-
+-    /// Single-ticker mode: only resample this ticker subdirectory (decimal id).
+-    #[arg(long)]
+-    ticker: Option<String>,
+-
+-    /// Worker thread pool size for rayon. Keep small on the cluster (the node
+-    /// just recovered from I/O thrash — the runbook runs serial, parallel=1).
+-    #[arg(long, default_value = "2")]
+-    parallel: usize,
+-
+-    /// Don't write `.idx.new`, only print the would-be report.
+-    #[arg(long)]
+-    dry_run: bool,
+-
+-    /// Commit phase: after writing `.new`, atomically rename `.idx → .idx.bak`
+-    /// and `.new → .idx`. Without this flag, `.new` files are written but
+-    /// originals stay in place (lets you inspect before committing).
+-    #[arg(long)]
+-    commit: bool,
+-}
+-
+-/// Per-shard outcome (one row in the final CSV report).
+-#[derive(Debug, Clone)]
+-struct ShardReport {
+-    ticker: String,
+-    date: String,
+-    bytes_old: u64,
+-    count_old: u64,
+-    count_new: u64,
+-    bytes_new: u64,
+-    median_spacing_old_ms: i64,
+-    median_spacing_new_ms: i64,
+-    dropped_misrouted: usize,
+-    skipped_already_target: bool,
+-    invariants_passed: bool,
+-    invariants_failed: Vec<String>,
+-    duration_ms: u128,
+-}
+-
+-fn main() -> Result<()> {
+-    nxr_sdk::logging::init("info");
+-
+-    let args = Args::parse();
+-    if args.commit && args.dry_run {
+-        bail!("--commit and --dry-run are mutually exclusive");
+-    }
+-    if args.target_ms == 0 || args.source_ms == 0 {
+-        bail!("source_ms and target_ms must be > 0");
+-    }
+-    if args.target_ms % args.source_ms != 0 {
+-        bail!(
+-            "target_ms ({}) must be an integer multiple of source_ms ({})",
+-            args.target_ms,
+-            args.source_ms
+-        );
+-    }
+-    let factor = (args.target_ms / args.source_ms) as usize;
+-    if factor < 2 {
+-        bail!("factor (target/source) must be >= 2; got {}", factor);
+-    }
+-    info!(
+-        input_dir = %args.input_dir.display(),
+-        source_ms = args.source_ms,
+-        target_ms = args.target_ms,
+-        factor,
+-        commit = args.commit,
+-        dry_run = args.dry_run,
+-        "resample-idx starting (sharded, last-in-bucket)"
+-    );
+-
+-    rayon::ThreadPoolBuilder::new()
+-        .num_threads(args.parallel.max(1))
+-        .build_global()
+-        .ok(); // ignore if already set
+-
+-    let shards = collect_shards(&args.input_dir, args.ticker.as_deref())?;
+-    if shards.is_empty() {
+-        bail!(
+-            "no <ticker>/<date>.idx shards found under {}",
+-            args.input_dir.display()
+-        );
+-    }
+-    info!(shard_count = shards.len(), "scanned input directory");
+-
+-    // Panic-safe: each shard goes through catch_unwind so one bad file does NOT
+-    // abort the rayon collect (which would discard every already-completed
+-    // result). A prior prod run lost ~290/351 results to a single panic.
+-    let reports: Vec<ShardReport> = shards
+-        .par_iter()
+-        .map(|sh| {
+-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+-                resample_shard(sh, &args)
+-            }));
+-            match result {
+-                Ok(Ok(r)) => r,
+-                Ok(Err(e)) => {
+-                    error!(ticker = %sh.ticker, date = %sh.date, error = %e, "resample failed");
+-                    err_report(sh, format!("error: {e}"))
+-                }
+-                Err(panic_box) => {
+-                    let msg = panic_msg(&panic_box);
+-                    error!(ticker = %sh.ticker, date = %sh.date, panic = %msg, "resample PANICKED");
+-                    err_report(sh, format!("panic: {msg}"))
+-                }
+-            }
+-        })
+-        .collect();
+-
+-    write_csv_report(&args.input_dir, &reports)?;
+-
+-    let passed = reports.iter().filter(|r| r.invariants_passed).count();
+-    let skipped = reports.iter().filter(|r| r.skipped_already_target).count();
+-    let failed = reports.len() - passed;
+-    info!(passed, skipped, failed, "resample complete");
+-    if failed > 0 {
+-        warn!("{failed} shard(s) failed invariants — see resample-report.csv");
+-        std::process::exit(2);
+-    }
+-    Ok(())
+-}
+-
+-/// A discovered shard: (ticker dir name, date stem, path).
+-struct ShardRef {
+-    ticker: String,
+-    date: String,
+-    path: PathBuf,
+-}
+-
+-/// Walk `<input_dir>/<ticker_id>/<YYYY-MM-DD>.idx`. Ticker id is the SUBDIR
+-/// name (decimal u64); date is the file stem. `only` filters by ticker dir.
+-///
+-/// ⚠ LIVE-SHARD SAFETY: the CURRENT UTC day's shard is the file the live
+-/// aggregator (`IdxShardWriter`) holds open. Resampling it (atomic
+-/// `<date>.idx → .idx.bak`, `<date>.new → .idx`) orphans the live writer's fd
+-/// into the `.idx.bak` inode — live ticks then append to `.bak` while the API
+-/// reads the frozen resampled `.idx`. This is UNCONDITIONAL: not even `--force`
+-/// can override it (`--force` only relaxes invariant/quality gates, never this
+-/// invariant). The only safe way to rewrite today's shard is to coordinate a
+-/// live-writer stop/flush/reopen — out of scope here. Confirmed prod incident
+-/// 2026-06-10. Skipped shards are logged at INFO; they resample after midnight
+-/// rotation closes them.
+-fn collect_shards(root: &Path, only: Option<&str>) -> Result<Vec<ShardRef>> {
+-    let today = shard::today_utc();
+-    let mut out = Vec::new();
+-    for entry in fs::read_dir(root).with_context(|| format!("read_dir {}", root.display()))? {
+-        let entry = entry?;
+-        let path = entry.path();
+-        if !path.is_dir() {
+-            continue;
+-        }
+-        let ticker = match path.file_name().and_then(|s| s.to_str()) {
+-            Some(n) => n.to_string(),
+-            None => continue,
+-        };
+-        // Ticker subdirs are decimal u64 ids; skip anything else (.bak roots etc.).
+-        if ticker.parse::<u64>().is_err() {
+-            continue;
+-        }
+-        if let Some(filter) = only {
+-            if ticker != filter {
+-                continue;
+-            }
+-        }
+-        // `list_shards` only matches `<YYYY-MM-DD>.idx` (date-parseable stem).
+-        for (date, shard_path) in shard::list_shards(&path, "idx")? {
+-            // LIVE-SHARD SAFETY: never rewrite the current UTC day's shard —
+-            // it is held open by the live aggregator (see fn doc + skip guard).
+-            if date >= today {
+-                info!(
+-                    ticker = %ticker,
+-                    date = %shard::date_stem(date),
+-                    "skipping current-day shard (live-open, will resample after rotation)"
+-                );
+-                continue;
+-            }
+-            out.push(ShardRef {
+-                ticker: ticker.clone(),
+-                date: shard::date_stem(date),
+-                path: shard_path,
+-            });
+-        }
+-    }
+-    out.sort_by(|a, b| {
+-        (a.ticker.as_str(), a.date.as_str()).cmp(&(b.ticker.as_str(), b.date.as_str()))
+-    });
+-    Ok(out)
+-}
+-
+-fn resample_shard(sh: &ShardRef, args: &Args) -> Result<ShardReport> {
+-    let started = std::time::Instant::now();
+-    let expected_ticker: u64 = sh
+-        .ticker
+-        .parse::<u64>()
+-        .with_context(|| format!("ticker dir name not a u64: {}", sh.ticker))?;
+-
+-    let bytes_old = fs::metadata(&sh.path)?.len();
+-    let mut records: Vec<IndexRecord> = shard::read_shard_aligned(&sh.path)
+-        .with_context(|| format!("read {}", sh.path.display()))?;
+-    let raw_count = records.len();
+-
+-    // Filter to the directory's ticker. Some prod shards contain mis-routed
+-    // records (aggregator wrote rows under the wrong ticker dir — historical
+-    // bug). The dir name is authoritative; keep only body-ticker matches so the
+-    // output is semantically clean for this ticker. `.bak` retains everything
+-    // for forensic recovery. (This filter was dead in the flat-layout version
+-    // because the id was parsed from the date-stem filename and never matched.)
+-    let before = records.len();
+-    records.retain(|r| r.index.ticker == expected_ticker);
+-    let dropped_misrouted = before - records.len();
+-    if dropped_misrouted > 0 {
+-        warn!(
+-            ticker = %sh.ticker,
+-            date = %sh.date,
+-            dropped = dropped_misrouted,
+-            kept = records.len(),
+-            "filtered misrouted records (aggregator bug)"
+-        );
+-    }
+-
+-    if records.is_empty() {
+-        return Ok(empty_report(sh, bytes_old, dropped_misrouted, started));
+-    }
+-
+-    let median_spacing_old_ms = median_spacing(&records);
+-
+-    // Idempotency skip: already at target cadence AND every row already healed.
+-    let already_target = is_already_target(&records, args.target_ms as i64);
+-    if already_target {
+-        info!(ticker = %sh.ticker, date = %sh.date, "already at target cadence — skipped");
+-        return Ok(ShardReport {
+-            ticker: sh.ticker.clone(),
+-            date: sh.date.clone(),
+-            bytes_old,
+-            count_old: raw_count as u64,
+-            count_new: records.len() as u64,
+-            bytes_new: bytes_old,
+-            median_spacing_old_ms,
+-            median_spacing_new_ms: median_spacing_old_ms,
+-            dropped_misrouted,
+-            skipped_already_target: true,
+-            invariants_passed: true,
+-            invariants_failed: vec![],
+-            duration_ms: started.elapsed().as_millis(),
+-        });
+-    }
+-
+-    // --- Down-sample: last-in-bucket per 200ms window ---
+-    let resampled = resample_last_in_bucket(&records, args.target_ms as i64);
+-    let count_new = resampled.len() as u64;
+-    let rec_size = std::mem::size_of::<IndexRecord>() as u64;
+-    let bytes_new = count_new * rec_size;
+-    let median_spacing_new_ms = median_spacing(&resampled);
+-
+-    // --- Verify invariants ---
+-    let mut failures = Vec::new();
+-    verify_invariants(&records, &resampled, args.target_ms as i64, &mut failures);
+-    let invariants_passed = failures.is_empty();
+-
+-    // --- Write .new (unless dry-run) ---
+-    if !args.dry_run && invariants_passed {
+-        let new_path = with_suffix(&sh.path, "idx.new");
+-        nxr_sdk::ipc::write_atomic::<IndexRecord>(&new_path, &resampled)
+-            .with_context(|| format!("write {}", new_path.display()))?;
+-
+-        if args.commit {
+-            let bak_path = with_suffix(&sh.path, "idx.bak");
+-            fs::rename(&sh.path, &bak_path).with_context(|| {
+-                format!("rename {} -> {}", sh.path.display(), bak_path.display())
+-            })?;
+-            fs::rename(&new_path, &sh.path).with_context(|| {
+-                format!("rename {} -> {}", new_path.display(), sh.path.display())
+-            })?;
+-            info!(ticker = %sh.ticker, date = %sh.date, count_old = records.len(), count_new, "committed");
+-        } else {
+-            info!(ticker = %sh.ticker, date = %sh.date, count_old = records.len(), count_new, "wrote .new (not committed)");
+-        }
+-    }
+-
+-    Ok(ShardReport {
+-        ticker: sh.ticker.clone(),
+-        date: sh.date.clone(),
+-        bytes_old,
+-        count_old: records.len() as u64,
+-        count_new,
+-        bytes_new,
+-        median_spacing_old_ms,
+-        median_spacing_new_ms,
+-        dropped_misrouted,
+-        skipped_already_target: false,
+-        invariants_passed,
+-        invariants_failed: failures,
+-        duration_ms: started.elapsed().as_millis(),
+-    })
+-}
+-
+-/// Bin start (floor to target_ms grid).
+-#[inline]
+-fn bin_start(ts_ms: i64, target_ms: i64) -> i64 {
+-    (ts_ms / target_ms) * target_ms
+-}
+-
+-/// Down-sample by keeping the **last (latest-ts) record in each target_ms
+-/// bin**, re-stamped to the bin start. Body (incl. `confidence` + flags) copied
+-/// verbatim; `FLAG_IDX_HEALED` OR'd in. `records` must be ts-ascending (shard
+-/// invariant); we do not re-sort here. One output row per occupied bin.
+-fn resample_last_in_bucket(records: &[IndexRecord], target_ms: i64) -> Vec<IndexRecord> {
+-    let mut out: Vec<IndexRecord> = Vec::with_capacity(records.len() / 2 + 1);
+-    let mut cur_bin: Option<i64> = None;
+-    for r in records {
+-        let bin = bin_start(to_epoch_ms(r.header.get_timestamp()), target_ms);
+-        match cur_bin {
+-            Some(b) if b == bin => {
+-                // Same bin: replace the in-progress representative with this
+-                // later record (last-in-bucket wins).
+-                *out.last_mut().unwrap() = stamp(r, bin);
+-            }
+-            _ => {
+-                out.push(stamp(r, bin));
+-                cur_bin = Some(bin);
+-            }
+-        }
+-    }
+-    out
+-}
+-
+-/// Copy a record verbatim, re-stamp header ts to `bin_ms`, OR in FLAG_IDX_HEALED.
+-/// Body (confidence, FLAG_CONF_ACTIVE / FLAG_CONF_FRESHNESS, ci, vols, counters)
+-/// untouched — the packed liveness byte and its marker travel together verbatim.
+-#[inline]
+-fn stamp(r: &IndexRecord, bin_ms: i64) -> IndexRecord {
+-    let mut out = *r;
+-    let mut header = out.header;
+-    header.set_timestamp(from_epoch_ms(bin_ms));
+-    out.header = header;
+-    // Read packed field via copy, OR the marker, write back.
+-    let flags = out.index.flags | FLAG_IDX_HEALED;
+-    out.index.flags = flags;
+-    out
+-}
+-
+-/// True if the shard is already at target cadence (median spacing == target_ms)
+-/// AND every record already carries FLAG_IDX_HEALED. Used to skip on re-run.
+-fn is_already_target(records: &[IndexRecord], target_ms: i64) -> bool {
+-    if records.len() < 2 {
+-        return false;
+-    }
+-    let all_healed = records
+-        .iter()
+-        .all(|r| (r.index.flags & FLAG_IDX_HEALED) != 0);
+-    all_healed && median_spacing(records) == target_ms
+-}
+-
+-/// Median inter-record spacing in ms (0 if < 2 records). Robust to gaps.
+-fn median_spacing(records: &[IndexRecord]) -> i64 {
+-    if records.len() < 2 {
+-        return 0;
+-    }
+-    let deltas: Vec<i64> = records
+-        .windows(2)
+-        .map(|w| {
+-            to_epoch_ms(w[1].header.get_timestamp()) - to_epoch_ms(w[0].header.get_timestamp())
+-        })
+-        .filter(|d| *d > 0)
+-        .collect();
+-    if deltas.is_empty() {
+-        return 0;
+-    }
+-    // Spacing is whole ms, so the averaged middle of an even sample rounds.
+-    nxr_sdk::stats::median_by(&deltas, |&v| v as f64).round() as i64
+-}
+-
+-fn verify_invariants(
+-    old: &[IndexRecord],
+-    new: &[IndexRecord],
+-    target_ms: i64,
+-    failures: &mut Vec<String>,
+-) {
+-    // (1) count_new must be ≤ count_old and roughly half (one row per occupied
+-    //     200ms bin; clusters/gaps allow a range). Upper bound = #old bins.
+-    if new.len() > old.len() {
+-        failures.push(format!("count grew: {} -> {}", old.len(), new.len()));
+-    }
+-
+-    // (2) Every new ts is bin-aligned to the target grid.
+-    if let Some(bad) = new
+-        .iter()
+-        .find(|r| to_epoch_ms(r.header.get_timestamp()) % target_ms != 0)
+-    {
+-        let ts = to_epoch_ms(bad.header.get_timestamp());
+-        failures.push(format!("ts {ts} not aligned to {target_ms}ms grid"));
+-    }
+-
+-    // (3) Strictly increasing bin timestamps (one row per bin → strict).
+-    for w in new.windows(2) {
+-        let a = to_epoch_ms(w[0].header.get_timestamp());
+-        let b = to_epoch_ms(w[1].header.get_timestamp());
+-        if b <= a {
+-            failures.push(format!("non-increasing bin ts: {a} -> {b}"));
+-            break;
+-        }
+-    }
+-
+-    // (4) No fabricated future data: last new ts ≤ last old ts (bin-floored).
+-    if let (Some(no), Some(oo)) = (new.last(), old.last()) {
+-        let last_new = to_epoch_ms(no.header.get_timestamp());
+-        let last_old = to_epoch_ms(oo.header.get_timestamp());
+-        if last_new > last_old {
+-            failures.push(format!("last_new ts {last_new} > last_old {last_old}"));
+-        }
+-    }
+-
+-    // (5) Every new record carries FLAG_IDX_HEALED.
+-    if let Some(bad) = new.iter().find(|r| (r.index.flags & FLAG_IDX_HEALED) == 0) {
+-        let f = bad.index.flags;
+-        failures.push(format!("record missing FLAG_IDX_HEALED (flags={f:#x})"));
+-    }
+-
+-    // (6) Confidence is NOT fabricated: the distribution of BOTH encoding markers
+-    //     is preserved (we never set or clear either). Every new row's marker bit
+-    //     must have come from some old row (last-in-bucket copies verbatim) — i.e.
+-    //     if NO old row had it set, no new row may have it set. Covers
+-    //     FLAG_CONF_ACTIVE (live packed encoding) as well as the legacy
+-    //     FLAG_CONF_FRESHNESS: fabricating the ACTIVE marker on a healed row would
+-    //     make the signed-quote gate and the G4 audits read a raw legacy count as
+-    //     a ticking-leg count.
+-    for (name, bit) in [
+-        ("FLAG_CONF_FRESHNESS", nxr_sdk::shard::FLAG_CONF_FRESHNESS),
+-        ("FLAG_CONF_ACTIVE", nxr_sdk::shard::FLAG_CONF_ACTIVE),
+-    ] {
+-        if old.iter().any(|r| (r.index.flags & bit) != 0) {
+-            continue;
+-        }
+-        if let Some(bad) = new.iter().find(|r| (r.index.flags & bit) != 0) {
+-            let f = bad.index.flags;
+-            failures.push(format!("fabricated {name} (flags={f:#x}) — none in source"));
+-        }
+-    }
+-
+-    // (7) Msg type preserved.
+-    if let (Some(o), Some(n)) = (old.first(), new.first()) {
+-        let ot = o.header.message_type();
+-        let nt = n.header.message_type();
+-        if ot != nt {
+-            failures.push(format!("msg_type changed: {ot} -> {nt}"));
+-        }
+-    }
+-}
+-
+-fn write_csv_report(input_dir: &Path, reports: &[ShardReport]) -> Result<()> {
+-    let path = input_dir.join("resample-report.csv");
+-    let mut f = fs::File::create(&path)?;
+-    writeln!(
+-        f,
+-        "ticker,date,bytes_old,count_old,count_new,bytes_new,median_spacing_old_ms,\
+-         median_spacing_new_ms,dropped_misrouted,skipped_already_target,\
+-         invariants_passed,duration_ms,failures"
+-    )?;
+-    for r in reports {
+-        writeln!(
+-            f,
+-            "{},{},{},{},{},{},{},{},{},{},{},{},{}",
+-            r.ticker,
+-            r.date,
+-            r.bytes_old,
+-            r.count_old,
+-            r.count_new,
+-            r.bytes_new,
+-            r.median_spacing_old_ms,
+-            r.median_spacing_new_ms,
+-            r.dropped_misrouted,
+-            r.skipped_already_target,
+-            r.invariants_passed,
+-            r.duration_ms,
+-            r.invariants_failed.join("|")
+-        )?;
+-    }
+-    info!(report = %path.display(), "report written");
+-    Ok(())
+-}
+-
+-// ── helpers ──────────────────────────────────────────────────────────────
+-
+-/// Append a dotted suffix to a path's filename: `2026-06-01.idx` + `idx.new`
+-/// → `2026-06-01.idx.new`. (`Path::with_extension` would clobber `.idx`.)
+-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+-    let mut name = path
+-        .file_stem()
+-        .and_then(|s| s.to_str())
+-        .unwrap_or("")
+-        .to_string();
+-    // file_stem strips the final `.idx`; re-add via the requested suffix which
+-    // itself starts with `idx`.
+-    name.push('.');
+-    name.push_str(suffix);
+-    path.with_file_name(name)
+-}
+-
+-fn empty_report(
+-    sh: &ShardRef,
+-    bytes_old: u64,
+-    dropped_misrouted: usize,
+-    started: std::time::Instant,
+-) -> ShardReport {
+-    ShardReport {
+-        ticker: sh.ticker.clone(),
+-        date: sh.date.clone(),
+-        bytes_old,
+-        count_old: 0,
+-        count_new: 0,
+-        bytes_new: 0,
+-        median_spacing_old_ms: 0,
+-        median_spacing_new_ms: 0,
+-        dropped_misrouted,
+-        skipped_already_target: false,
+-        invariants_passed: true,
+-        invariants_failed: vec![],
+-        duration_ms: started.elapsed().as_millis(),
+-    }
+-}
+-
+-fn err_report(sh: &ShardRef, msg: String) -> ShardReport {
+-    ShardReport {
+-        ticker: sh.ticker.clone(),
+-        date: sh.date.clone(),
+-        bytes_old: 0,
+-        count_old: 0,
+-        count_new: 0,
+-        bytes_new: 0,
+-        median_spacing_old_ms: 0,
+-        median_spacing_new_ms: 0,
+-        dropped_misrouted: 0,
+-        skipped_already_target: false,
+-        invariants_passed: false,
+-        invariants_failed: vec![msg],
+-        duration_ms: 0,
+-    }
+-}
+-
+-fn panic_msg(panic_box: &Box<dyn std::any::Any + Send>) -> String {
+-    if let Some(s) = panic_box.downcast_ref::<&str>() {
+-        s.to_string()
+-    } else if let Some(s) = panic_box.downcast_ref::<String>() {
+-        s.clone()
+-    } else {
+-        "unknown panic".to_string()
+-    }
+-}
+-
+-// Keep the INDEX msg-type import live as a documentation anchor: index records
+-// carry MITCH msg type code 4 (`message_type::INDEX`). Asserted via invariant 7.
+-#[allow(dead_code)]
+-const _MSG_TYPE_INDEX_REMINDER: u8 = message_type::INDEX;
+-
+-// ── tests ────────────────────────────────────────────────────────────────
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-    use mitch::common::message_type;
+-    use mitch::header::MitchHeader;
+-    use mitch::index::Index;
+-
+-    fn rec(ticker: u64, ts_ms: i64, bid: f64, confidence: u8, flags: u8) -> IndexRecord {
+-        let header = MitchHeader::new(message_type::INDEX, 1, from_epoch_ms(ts_ms), 1);
+-        let body = Index {
+-            ticker,
+-            bid,
+-            ask: bid + 1.0,
+-            vbid: 10,
+-            vask: 10,
+-            ci: 0,
+-            tick_count: 1,
+-            confidence,
+-            accepted: confidence,
+-            rejected: 0,
+-            flags,
+-        };
+-        IndexRecord::new(header, body)
+-    }
+-
+-    fn ts_of(r: &IndexRecord) -> i64 {
+-        to_epoch_ms(r.header.get_timestamp())
+-    }
+-
+-    /// 100→200ms last-in-bucket: 10 records at 100ms → 5 records at 200ms,
+-    /// each carrying the LATER sub-cycle's body (bid/confidence) verbatim, ts
+-    /// bin-aligned to the 200ms grid, FLAG_IDX_HEALED set, and NEITHER encoding
+-    /// marker (FLAG_CONF_FRESHNESS, FLAG_CONF_ACTIVE) untouched — clear stays clear.
+-    #[test]
+-    fn downsample_100_to_200_last_in_bucket() {
+-        let t0 = 1_700_000_000_000_i64; // already 200ms-aligned
+-        let ticker = 42;
+-        // ts: t0, +100, +200, +300, ... +900 → bins [t0, t0+200, t0+400, t0+600, t0+800]
+-        let recs: Vec<IndexRecord> = (0..10)
+-            .map(|i| rec(ticker, t0 + i * 100, 100.0 + i as f64, (i + 1) as u8, 0))
+-            .collect();
+-
+-        let out = resample_last_in_bucket(&recs, 200);
+-
+-        assert_eq!(out.len(), 5, "10 @100ms → 5 @200ms");
+-        // Each bin keeps the LATER (odd-index) record: confidence 2,4,6,8,10.
+-        let confs: Vec<u8> = out.iter().map(|r| r.index.confidence).collect();
+-        assert_eq!(confs, vec![2, 4, 6, 8, 10], "last-in-bucket body preserved");
+-        // ts bin-aligned + 200ms spacing.
+-        for (i, r) in out.iter().enumerate() {
+-            let ts = ts_of(r);
+-            assert_eq!(ts % 200, 0, "bin-aligned");
+-            assert_eq!(ts, t0 + i as i64 * 200, "200ms grid");
+-        }
+-        assert_eq!(median_spacing(&out), 200, "spacing ≈ 200ms");
+-        // Marker set, NEITHER encoding flag fabricated.
+-        assert!(out.iter().all(|r| (r.index.flags & FLAG_IDX_HEALED) != 0));
+-        assert!(out
+-            .iter()
+-            .all(|r| (r.index.flags & nxr_sdk::shard::FLAG_CONF_FRESHNESS) == 0));
+-        assert!(
+-            out.iter()
+-                .all(|r| (r.index.flags & nxr_sdk::shard::FLAG_CONF_ACTIVE) == 0),
+-            "healed rows must never claim the packed ACTIVE encoding"
+-        );
+-
+-        let mut failures = Vec::new();
+-        verify_invariants(&recs, &out, 200, &mut failures);
+-        assert!(failures.is_empty(), "invariants: {failures:?}");
+-    }
+-
+-    /// Idempotency: re-running on an already-200ms, already-healed series is a
+-    /// no-op (one record per bin → same count + same timestamps).
+-    #[test]
+-    fn idempotent_on_target_cadence() {
+-        let t0 = 1_700_000_000_000_i64;
+-        let ticker = 7;
+-        let first: Vec<IndexRecord> = (0..6)
+-            .map(|i| rec(ticker, t0 + i * 100, 50.0 + i as f64, 3, 0))
+-            .collect();
+-        let once = resample_last_in_bucket(&first, 200);
+-        assert!(
+-            is_already_target(&once, 200),
+-            "post-pass shard is at target"
+-        );
+-        let twice = resample_last_in_bucket(&once, 200);
+-        assert_eq!(once.len(), twice.len(), "re-run count stable");
+-        for (a, b) in once.iter().zip(&twice) {
+-            assert_eq!(ts_of(a), ts_of(b), "re-run ts stable");
+-            assert_eq!(a.index.confidence, b.index.confidence, "body stable");
+-        }
+-    }
+-
+-    /// LIVE-SHARD SAFETY: the resample plan (`collect_shards`) EXCLUDES the
+-    /// current UTC day's shard (live-open by the aggregator) while still
+-    /// including a closed past-day shard. Renaming today's shard would orphan
+-    /// the live writer's fd into the `.idx.bak` inode (prod incident 2026-06-10).
+-    #[test]
+-    fn plan_excludes_today_includes_past() {
+-        use nxr_sdk::shard::{date_stem, idx_dir, shard_path, today_utc, write_shard_atomic};
+-
+-        let root = std::env::temp_dir().join(format!("resample_skip_today_{}", std::process::id()));
+-        let _ = fs::remove_dir_all(&root);
+-        let ticker_id: u64 = 42;
+-        let dir = idx_dir(&root, ticker_id);
+-        fs::create_dir_all(&dir).unwrap();
+-
+-        let today = today_utc();
+-        let past = today.pred_opt().unwrap(); // yesterday (closed)
+-
+-        // One record per shard is enough — collect_shards only inspects the
+-        // <YYYY-MM-DD>.idx filename, not the body.
+-        let one = [rec(ticker_id, 1_700_000_000_000, 100.0, 1, 0)];
+-        let bytes: Vec<u8> = one
+-            .iter()
+-            .flat_map(|r| bytemuck::bytes_of(r).iter().copied())
+-            .collect();
+-        write_shard_atomic(&shard_path(&dir, past, "idx"), &bytes).unwrap();
+-        write_shard_atomic(&shard_path(&dir, today, "idx"), &bytes).unwrap();
+-
+-        let indexes_root = root.join("indexes");
+-        let plan = collect_shards(&indexes_root, None).unwrap();
+-        let dates: Vec<&str> = plan.iter().map(|s| s.date.as_str()).collect();
+-
+-        assert!(
+-            dates.contains(&date_stem(past).as_str()),
+-            "past-day shard must be in the resample plan: {dates:?}"
+-        );
+-        assert!(
+-            !dates.contains(&date_stem(today).as_str()),
+-            "today's live-open shard must be EXCLUDED from the plan: {dates:?}"
+-        );
+-        assert_eq!(
+-            plan.len(),
+-            1,
+-            "exactly the one past-day shard, today skipped"
+-        );
+-
+-        let _ = fs::remove_dir_all(&root);
+-    }
+-
+-    /// Confidence is NEVER converted, across all THREE encodings: a legacy-count
+-    /// record (both flags clear) stays a legacy count with both clear; a legacy
+-    /// freshness record keeps FLAG_CONF_FRESHNESS; a packed record keeps
+-    /// FLAG_CONF_ACTIVE **and its exact byte** (count bits + fresh-weight bit) —
+-    /// none is fabricated, converted, or stripped.
+-    #[test]
+-    fn confidence_flag_preserved_verbatim() {
+-        let t0 = 1_700_000_000_000_i64;
+-        let ticker = 9;
+-        let fresh = nxr_sdk::shard::FLAG_CONF_FRESHNESS;
+-        let active = nxr_sdk::shard::FLAG_CONF_ACTIVE;
+-        // packed: 3 ticking legs + fresh-weight OK → 0x83.
+-        let packed = mitch::index::conf_pack_active(3, true);
+-        // bin 1: legacy-count rows (both clear); bin 2: freshness rows; bin 3: packed.
+-        let recs = vec![
+-            rec(ticker, t0, 1.0, 12, 0),
+-            rec(ticker, t0 + 100, 1.0, 15, 0),
+-            rec(ticker, t0 + 200, 1.0, 80, fresh),
+-            rec(ticker, t0 + 300, 1.0, 84, fresh),
+-            rec(ticker, t0 + 400, 1.0, packed, active),
+-            rec(ticker, t0 + 500, 1.0, packed, active),
+-        ];
+-        let out = resample_last_in_bucket(&recs, 200);
+-        assert_eq!(out.len(), 3);
+-        // bin1 → later legacy row: conf 15, both markers clear.
+-        assert_eq!(out[0].index.confidence, 15);
+-        assert_eq!(
+-            out[0].index.flags & (fresh | active),
+-            0,
+-            "legacy stays unmarked"
+-        );
+-        // bin2 → later freshness row: conf 84, freshness flag still set, ACTIVE not
+-        // fabricated (a legacy fraction must never be read as a ticking count).
+-        assert_eq!(out[1].index.confidence, 84);
+-        assert_ne!(out[1].index.flags & fresh, 0, "freshness flag preserved");
+-        assert_eq!(out[1].index.flags & active, 0, "ACTIVE never fabricated");
+-        // bin3 → packed row: byte AND flag verbatim, so the count still decodes.
+-        assert_eq!(out[2].index.confidence, packed);
+-        assert_ne!(out[2].index.flags & active, 0, "ACTIVE flag preserved");
+-        assert_eq!(
+-            out[2].index.flags & fresh,
+-            0,
+-            "fraction flag never fabricated"
+-        );
+-        assert_eq!(mitch::index::conf_active_count(out[2].index.confidence), 3);
+-        assert!(mitch::index::conf_fresh_weight_ok(out[2].index.confidence));
+-
+-        let mut failures = Vec::new();
+-        verify_invariants(&recs, &out, 200, &mut failures);
+-        assert!(failures.is_empty(), "invariants: {failures:?}");
+-    }
+-
+-    /// The no-fabrication guard must FIRE on FLAG_CONF_ACTIVE, not just on the
+-    /// legacy fraction flag: a healed row that claims the packed encoding would
+-    /// make the signed-quote gate read a raw legacy count as a ticking-leg count.
+-    #[test]
+-    fn fabricated_active_flag_fails_invariants() {
+-        let t0 = 1_700_000_000_000_i64;
+-        let ticker = 11;
+-        let old = vec![
+-            rec(ticker, t0, 1.0, 12, 0),
+-            rec(ticker, t0 + 100, 1.0, 15, 0),
+-        ];
+-        let mut new = resample_last_in_bucket(&old, 200);
+-        new[0].index.flags |= nxr_sdk::shard::FLAG_CONF_ACTIVE;
+-        let mut failures = Vec::new();
+-        verify_invariants(&old, &new, 200, &mut failures);
+-        assert!(
+-            failures
+-                .iter()
+-                .any(|f| f.contains("fabricated FLAG_CONF_ACTIVE")),
+-            "guard must catch a fabricated ACTIVE marker: {failures:?}"
+-        );
+-    }
+-}
+-- 
+2.50.1 (Apple Git-155)
+
+
+From 7dc831721027bfe34de931f8f3e6a2ded6e0a521 Mon Sep 17 00:00:00 2001
+From: Paul de Renty <paul@nxrates.com>
+Date: Tue, 1 Dec 2026 00:51:52 +0700
+Subject: [PATCH 2/5] fix(downsample-idx): era bounds, splice, disk guard
+
+- --era-start/--era-end: only rows of a node's fast-row era are rewritten; older 100/200 ms rows (boot phase, off the wall-clock grid) and storing-writer rows are copied byte for byte. A shard whose in-era median spacing is already >= the stored cadence is left as is (NATIVE). The idempotence claim was only true for phase-locked input.
+- --splice-dir/--hole: merge-idx composites from a scratch root fill live gaps (> --min-gap-ms) inside named hole windows, flagged FLAG_HISTORICAL_BACKFILL, restamped onto the 200 ms grid and gated in the same rewrite, so splice and downsample install once per day.
+- statvfs guard (--min-free-mb) before every staged, backup and install write; every write is read back; write_shard_atomic now fails on fsync errors.
+---
+ src/bin/downsample_idx.rs | 537 ++++++++++++++++++++++++++++++--------
+ 1 file changed, 435 insertions(+), 102 deletions(-)
+
+diff --git a/src/bin/downsample_idx.rs b/src/bin/downsample_idx.rs
+index d54606a..f0f3d4a 100644
+--- a/src/bin/downsample_idx.rs
++++ b/src/bin/downsample_idx.rs
+@@ -1,22 +1,37 @@
+ //! Rewrite CLOSED-day `.idx` shards to the stored cadence
+ //! (`network.storage_interval_ms`), keeping exactly what the live writer keeps
+-//! when its rows run faster than it stores (core `Aggregator::storage_due`).
++//! when its rows run faster than it stores (core `Aggregator::storage_due`),
++//! and optionally splice exchange-composite rows into restart holes.
++//!
++//! # Scope: the fast-row era only
++//!
++//! Only live rows with `ts` in `[--era-start, --era-end)` are rewritten: the
++//! span a node wrote rows faster than it stores (50 ms rows from 2026-11-28,
++//! per node from its own cadence switch, up to the roll of the 200 ms storing
++//! writer). Rows outside it are copied byte for byte: an older 100/200 ms
++//! writer's rows sit at its boot phase, not on the wall-clock grid, and a
++//! storing writer stamps at `kS + j` with `j` up to a slow cycle; the window
++//! rule below would move either by up to `S - t`. As a cross-check, a shard
++//! whose in-era median row spacing is already `>= S` is treated as native and
++//! left as it is (`NATIVE`).
+ //!
+ //! # Rule (per day, per ticker; S = `--interval-ms`, t = `--tick-ms`)
+ //!
+ //! The live writer stores on the first row of each wall-clock bucket
+ //! `[kS, (k+1)S)`, i.e. at `kS + j`, `0 <= j < t`, and stores each id's LATEST
+-//! row since the previous storing row, stamped at the storing row. Offline:
++//! row since the previous storing row, stamped at the storing row. Offline,
++//! over each run of rewritten rows (one not interrupted by a copied row):
+ //!
+-//! - window `k` = source records with `ts` in `[kS + t - S, kS + t)`: the rows
+-//!   since the last storing instant, up to and including this one;
+-//! - candidate = the LAST record of a non-empty window, stamped
+-//!   `max(ts, kS)`: a row on the storing tick keeps its own stamp, an earlier
+-//!   one takes the instant it would have been stored at;
++//! - window `k` = rows with `ts` in `[kS + t - S, kS + t)`: the rows since the
++//!   last storing instant, up to and including this one;
++//! - candidate = the LAST row of a non-empty window, stamped `max(ts, kS)`: a
++//!   row on the storing tick keeps its own stamp, an earlier one takes the
++//!   instant it would have been stored at. If that stamp would reach the next
++//!   copied row, the candidate keeps its own `ts` (the only off-grid stamp);
+ //! - its `FLAG_HEARTBEAT_SENTINEL` bit is cleared, and it goes through the
+ //!   writer's own `nxr_sdk::shard::DeltaGate` (first of day forced): kept when
+ //!   bid, ask, vbid, vask or ci moved, re-flagged as a sentinel when unchanged
+-//!   for 60 s, dropped otherwise;
++//!   for 60 s, dropped otherwise; a copied row is committed to the gate as is;
+ //! - an empty window stores nothing (the source never goes 60 s without a
+ //!   record while its writer is alive, so a sentinel never bridges an outage);
+ //! - a candidate stamped past the day's end belongs to the next day's first
+@@ -24,41 +39,66 @@
+ //!
+ //! Bodies are copied verbatim (confidence and its encoding flags travel with
+ //! them); no provenance bit is added: the output is what a live writer at this
+-//! cadence writes. Idempotent: a shard already at the cadence comes back
+-//! byte-identical and is reported `UNCHANGED`.
++//! cadence writes. Re-running on an output is a no-op (`UNCHANGED`, or
++//! `NATIVE` once its rows are 200 ms apart) for the same era bounds.
++//!
++//! # Hole splice (`--splice-dir`, `--hole`)
++//!
++//! `--splice-dir` is an `indexes/` root holding `<id>/<date>.idx` composites
++//! built from exchange data by `merge-idx --out-dir <splice-dir>/<id> --from-date
++//! D --to-date D` (a scratch dir: merge-idx truncates whole days and takes the
++//! ticker's writer lock, so it must never point at the live root). A gap
++//! between two consecutive live rows (or the day's edges) longer than
++//! `--min-gap-ms` and overlapping a `--hole FROM..TO` window takes the
++//! composite rows strictly inside both, with `FLAG_HISTORICAL_BACKFILL` set.
++//! They are always rewritten (onto the wall-clock grid: merge-idx anchors its
++//! cycles at its first record) and pass the same DeltaGate, so splice and
++//! downsample are one rewrite per day through one installer.
+ //!
+ //! # Safety
+ //!
+ //! - Closed days only (`date < (now - 1 h)` UTC): the live writer owns today
+ //!   and takes late frames into yesterday until ~00:30.
+ //! - Never writes the input in place. Stage mode writes `<out-dir>/<id>/<date>.idx`
+-//!   (tmp + rename), `--out-dir` must lie outside `--input-dir`.
++//!   (tmp + fsync + rename + dir fsync), `--out-dir` must lie outside `--input-dir`.
+ //! - Every staged shard is verified before it is written: strictly increasing
+-//!   ts inside the day, every stamp on a storing instant, every body a source
+-//!   body, and at every storing instant the stored 5-field state equals the
+-//!   source state (spot equality); count never above the source's.
++//!   ts inside the day, every copied row present byte for byte, every
++//!   rewritten stamp on a storing instant (or its own ts before a copied row),
++//!   every body a source body, and at every storing instant the stored 5-field
++//!   state equals the source state (spot equality); count never above the
++//!   source's.
++//! - Free space: before each write, the target filesystem must keep
++//!   `--min-free-mb` beyond that write (staged copy, backup, install tmp).
++//!   Staging adds ~25% of each 50 ms shard and a backup on the same volume
++//!   keeps 100% of it: usage RISES until backups and staging are deleted.
++//!   Prefer `--backup-dir` on another volume, and go day by day: stage,
++//!   install, check, delete that day's backup and staging.
+ //! - `--install` recomputes from the CURRENT input and installs only when the
+ //!   staged bytes are identical to that result (so the source did not move
+-//!   since staging): original copied to `--backup-dir/<id>/<date>.idx` (or
+-//!   `--no-backup`), staged bytes written beside it as `<date>.idx.tmp`, fsync,
+-//!   renamed over it; the ticker's `manifest.json` entry is re-read and
+-//!   upserted right before its write. Do not install within 5 min of 00:00 UTC
+-//!   (the live writer rewrites manifests at rotation) or while a shard-writing
+-//!   Job runs.
++//!   since staging): original copied to `--backup-dir/<id>/<date>.idx` and read
++//!   back (or `--no-backup`; not on a node's first run), staged bytes written
++//!   beside it as `<date>.idx.tmp`, fsync, renamed over it, dir fsync, read
++//!   back; the ticker's `manifest.json` entry is re-read and upserted right
++//!   before its write. Do not install within 5 min of 00:00 UTC (the live
++//!   writer rewrites manifests at rotation) or while a shard-writing Job runs.
+ //!
+ //! ```sh
+ //! downsample-idx --input-dir /data/indexes --out-dir /data/reports/ds200/indexes \
+-//!     --from 2026-11-28 --to 2026-11-30 [--ticker ID].. [--interval-ms 200 --tick-ms 50]
+-//! downsample-idx ... --install --backup-dir /data/reports/ds200/backup   # or --no-backup
++//!     --from 2026-11-28 --to 2026-11-30 --era-start 2026-11-28T04:38:00Z \
++//!     [--era-end <roll of the storing writer>] [--ticker ID].. [--interval-ms 200 --tick-ms 50] \
++//!     [--splice-dir /data/reports/splice --hole 2026-11-29T00:00:25Z..2026-11-29T00:00:45Z]..
++//! downsample-idx ... --install --backup-dir /other-volume/ds200/backup   # or --no-backup
+ //! ```
+-//! Prints one TSV row per shard (`id date status in_n out_n in_bytes out_bytes`)
+-//! and a total; exit 1 if any shard failed.
++//! Prints one TSV row per shard (`id date status in_n out_n in_bytes out_bytes
++//! spliced`) and a total; exit 1 if any shard failed.
+ 
+-use anyhow::{ensure, Context, Result};
++use anyhow::{bail, ensure, Context, Result};
+ use clap::Parser;
+ use mitch::timestamp::from_epoch_ms;
+ use nxr_sdk::ipc::record::IndexRecord;
+-use nxr_sdk::shard::{self, DeltaGate, ShardRecord, FLAG_HEARTBEAT_SENTINEL, MS_PER_DAY};
++use nxr_sdk::shard::{
++    self, DeltaGate, ShardRecord, FLAG_HEARTBEAT_SENTINEL, FLAG_HISTORICAL_BACKFILL, MS_PER_DAY,
++};
+ use std::fs;
+ use std::path::{Path, PathBuf};
+ 
+@@ -77,6 +117,14 @@ struct Args {
+     /// Last UTC day, inclusive; must be closed.
+     #[arg(long)]
+     to: String,
++    /// Start of this node's fast-row era (RFC 3339 or epoch ms): live rows
++    /// before it are copied as they are.
++    #[arg(long, value_parser = parse_instant)]
++    era_start: i64,
++    /// End of the fast-row era (the storing writer's roll; RFC 3339 or epoch
++    /// ms). Absent = no end.
++    #[arg(long, value_parser = parse_instant)]
++    era_end: Option<i64>,
+     /// Stored cadence (`network.storage_interval_ms`).
+     #[arg(long, default_value_t = 200)]
+     interval_ms: i64,
+@@ -86,10 +134,23 @@ struct Args {
+     /// Only these MITCH ids (default: every ticker dir).
+     #[arg(long)]
+     ticker: Vec<u64>,
++    /// `indexes/` root of merge-idx composites to splice into holes.
++    #[arg(long, requires = "hole")]
++    splice_dir: Option<PathBuf>,
++    /// Hole window `FROM..TO` (RFC 3339 or epoch ms), repeatable: only gaps
++    /// overlapping one are filled.
++    #[arg(long, value_parser = parse_window, requires = "splice_dir")]
++    hole: Vec<(i64, i64)>,
++    /// A live gap shorter than this is not a hole.
++    #[arg(long, default_value_t = 1_000)]
++    min_gap_ms: i64,
++    /// Space every write must leave free on its filesystem, MiB.
++    #[arg(long, default_value_t = 4_096)]
++    min_free_mb: u64,
+     /// Install staged shards over the input (see module doc).
+     #[arg(long)]
+     install: bool,
+-    /// `--install`: keep each original here first.
++    /// `--install`: keep each original here first (best on another volume).
+     #[arg(long)]
+     backup_dir: Option<PathBuf>,
+     /// `--install` without a backup (the space comes back at once).
+@@ -97,12 +158,31 @@ struct Args {
+     no_backup: bool,
+ }
+ 
++fn parse_instant(s: &str) -> Result<i64, String> {
++    if let Ok(ms) = s.parse::<i64>() {
++        return Ok(ms);
++    }
++    chrono::DateTime::parse_from_rfc3339(s)
++        .map(|d| d.timestamp_millis())
++        .map_err(|e| format!("{s}: neither epoch ms nor RFC 3339 ({e})"))
++}
++
++fn parse_window(s: &str) -> Result<(i64, i64), String> {
++    let (a, b) = s.split_once("..").ok_or_else(|| format!("{s}: expected FROM..TO"))?;
++    let (a, b) = (parse_instant(a)?, parse_instant(b)?);
++    if a >= b {
++        return Err(format!("{s}: FROM must be before TO"));
++    }
++    Ok((a, b))
++}
++
+ fn main() -> Result<()> {
+     nxr_sdk::logging::init("info");
+     let a = Args::parse();
+     // Even ms: a MITCH tick is 16 us, so only an even ms restamps exactly.
+     ensure!(a.tick_ms > 0 && a.tick_ms % 2 == 0 && a.interval_ms >= a.tick_ms && a.interval_ms % a.tick_ms == 0,
+         "--interval-ms must be a multiple of an even --tick-ms");
++    ensure!(a.era_end.is_none_or(|e| e > a.era_start), "--era-end must follow --era-start");
+     ensure!(!a.install || (a.backup_dir.is_some() != a.no_backup), "--install needs exactly one of --backup-dir, --no-backup");
+     let input = fs::canonicalize(&a.input_dir).with_context(|| a.input_dir.display().to_string())?;
+     fs::create_dir_all(&a.out_dir)?;
+@@ -114,6 +194,10 @@ fn main() -> Result<()> {
+         ensure!(!b.starts_with(&input) && !b.starts_with(&out) && !out.starts_with(&b),
+             "--backup-dir must lie outside --input-dir and --out-dir");
+     }
++    if let Some(sp) = &a.splice_dir {
++        let sp = fs::canonicalize(sp).with_context(|| sp.display().to_string())?;
++        ensure!(!sp.starts_with(&input) && !input.starts_with(&sp), "--splice-dir and --input-dir must not nest");
++    }
+     let (from, to) = (shard::parse_utc_date(&a.from)?, shard::parse_utc_date(&a.to)?);
+     let closed = shard::ts_ms_to_utc_date(nxr_sdk::now_ms() as i64 - 3_600_000);
+     ensure!(from <= to && to < closed, "--to must be a closed day (< {closed})");
+@@ -136,10 +220,10 @@ fn main() -> Result<()> {
+             }
+             let staged = shard::shard_path(&out.join(id.to_string()), date, "idx");
+             match run_one(&a, id, date, &src, &staged) {
+-                Ok((status, n_in, n_out)) => {
++                Ok((status, n_in, n_out, n_splice)) => {
+                     bytes_in += n_in as u64 * REC as u64;
+                     bytes_out += n_out as u64 * REC as u64;
+-                    println!("{id}\t{date}\t{status}\t{n_in}\t{n_out}\t{}\t{}", n_in * REC, n_out * REC);
++                    println!("{id}\t{date}\t{status}\t{n_in}\t{n_out}\t{}\t{}\t{n_splice}", n_in * REC, n_out * REC);
+                 }
+                 Err(e) => {
+                     fail += 1;
+@@ -148,7 +232,8 @@ fn main() -> Result<()> {
+             }
+         }
+     }
+-    println!("TOTAL\tin_bytes={bytes_in}\tout_bytes={bytes_out}\treclaim_bytes={}\tfailed={fail}", bytes_in - bytes_out);
++    println!("TOTAL\tin_bytes={bytes_in}\tout_bytes={bytes_out}\treclaim_bytes={}\tfailed={fail}",
++        bytes_in as i64 - bytes_out as i64);
+     if fail > 0 {
+         std::process::exit(1);
+     }
+@@ -157,38 +242,83 @@ fn main() -> Result<()> {
+ 
+ const REC: usize = std::mem::size_of::<IndexRecord>();
+ 
+-fn run_one(a: &Args, id: u64, date: chrono::NaiveDate, src: &Path, staged: &Path) -> Result<(&'static str, usize, usize)> {
++/// Free bytes for an unprivileged writer on `path`'s filesystem.
++fn free_bytes(path: &Path) -> Result<u64> {
++    use std::ffi::CString;
++    use std::os::unix::ffi::OsStrExt;
++    let c = CString::new(path.as_os_str().as_bytes())?;
++    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
++    // SAFETY: `c` is NUL-terminated and `st` is a valid out-pointer.
++    let rc = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
++    ensure!(rc == 0, "statvfs {}: {}", path.display(), std::io::Error::last_os_error());
++    Ok(st.f_bavail as u64 * st.f_frsize as u64)
++}
++
++/// Refuse a write of `bytes` under `dir` that would leave less than `--min-free-mb`.
++fn ensure_room(a: &Args, dir: &Path, bytes: usize) -> Result<()> {
++    let mut probe = dir;
++    while !probe.exists() {
++        probe = probe.parent().context("no existing ancestor")?;
++    }
++    let free = free_bytes(probe)?;
++    let need = bytes as u64 + a.min_free_mb * 1024 * 1024;
++    ensure!(free >= need, "{}: {free} B free, this write needs {need} B (incl. --min-free-mb)", probe.display());
++    Ok(())
++}
++
++/// Write `bytes` atomically and read them back.
++fn write_checked(a: &Args, path: &Path, bytes: &[u8]) -> Result<()> {
++    ensure_room(a, path.parent().context("shard parent")?, bytes.len())?;
++    shard::write_shard_atomic(path, bytes)?;
++    ensure!(fs::read(path)? == bytes, "read-back of {} differs from what was written", path.display());
++    Ok(())
++}
++
++fn run_one(a: &Args, id: u64, date: chrono::NaiveDate, src: &Path, staged: &Path) -> Result<(&'static str, usize, usize, usize)> {
+     let bytes = fs::read(src)?;
+     ensure!(bytes.len() % REC == 0, "torn shard: {} bytes", bytes.len());
+     let recs: &[IndexRecord] = bytemuck::cast_slice(&bytes);
+     let day = shard::day_start_ms(date);
+-    let out = downsample(recs, day, a.interval_ms, a.tick_ms)?;
+-    verify(recs, &out, day, a.interval_ms, a.tick_ms)?;
++    let comp = match &a.splice_dir {
++        Some(sp) => {
++            let p = shard::shard_path(&sp.join(id.to_string()), date, "idx");
++            if p.exists() { shard::read_shard_aligned::<IndexRecord>(&p)? } else { Vec::new() }
++        }
++        None => Vec::new(),
++    };
++    let spliced = splice_rows(recs, &comp, day, &a.hole, a.min_gap_ms);
++    let cfg = Cadence { day, s: a.interval_ms, t: a.tick_ms };
++    let era = (a.era_start, a.era_end.unwrap_or(i64::MAX));
++    let (src_rows, native) = classify(recs, &spliced, era, cfg.s);
++    let out = downsample(&src_rows, cfg)?;
++    verify(&src_rows, &out, cfg)?;
+     let out_bytes: &[u8] = bytemuck::cast_slice(&out);
++    let backfilled = |v: &[IndexRecord]| v.iter().filter(|r| r.index.flags & FLAG_HISTORICAL_BACKFILL != 0).count();
++    let n_splice = backfilled(&out).saturating_sub(backfilled(recs));
+     if out_bytes == bytes.as_slice() {
+         // An install killed between the shard and its manifest heals here.
+         if a.install {
+             refresh_manifest(src, date)?;
+         }
+-        return Ok(("UNCHANGED", recs.len(), out.len()));
++        return Ok((if native { "NATIVE" } else { "UNCHANGED" }, recs.len(), out.len(), 0));
+     }
+     if !a.install {
+-        shard::write_shard_atomic(staged, out_bytes)?;
+-        return Ok(("STAGED", recs.len(), out.len()));
++        write_checked(a, staged, out_bytes)?;
++        return Ok(("STAGED", recs.len(), out.len(), n_splice));
+     }
+     let have = fs::read(staged).with_context(|| format!("no staged shard {}", staged.display()))?;
+-    ensure!(have == out_bytes, "staged shard differs from a fresh downsample of the live one: re-stage");
++    ensure!(have == out_bytes, "staged shard differs from a fresh run on the live one: re-stage");
+     if let Some(b) = &a.backup_dir {
+         let dst = shard::shard_path(&b.join(id.to_string()), date, "idx");
+         if dst.exists() {
+             ensure!(fs::read(&dst)? == bytes, "backup {} exists with other bytes", dst.display());
+         } else {
+-            shard::write_shard_atomic(&dst, &bytes)?;
++            write_checked(a, &dst, &bytes)?;
+         }
+     }
+-    shard::write_shard_atomic(src, out_bytes)?;
++    write_checked(a, src, out_bytes)?;
+     refresh_manifest(src, date)?;
+-    Ok(("INSTALLED", recs.len(), out.len()))
++    Ok(("INSTALLED", recs.len(), out.len(), n_splice))
+ }
+ 
+ /// Re-read the ticker's live manifest and upsert this day's entry when it
+@@ -205,43 +335,136 @@ fn refresh_manifest(src: &Path, date: chrono::NaiveDate) -> Result<()> {
+     Ok(())
+ }
+ 
++/// One day's grid: day start, stored cadence `s`, source row spacing `t`.
++#[derive(Clone, Copy)]
++struct Cadence {
++    day: i64,
++    s: i64,
++    t: i64,
++}
++
++/// A source row and whether it is rewritten (`true`) or copied as is.
++type Row = (IndexRecord, bool);
++
++/// Composite rows for the holes of `live`: strictly inside a gap longer than
++/// `min_gap` (day edges included) and inside a `holes` window, flagged
++/// `FLAG_HISTORICAL_BACKFILL`.
++fn splice_rows(live: &[IndexRecord], comp: &[IndexRecord], day: i64, holes: &[(i64, i64)], min_gap: i64) -> Vec<IndexRecord> {
++    if comp.is_empty() || holes.is_empty() {
++        return Vec::new();
++    }
++    // Gap bounds, exclusive: the day's edges stand in for a missing neighbour.
++    let mut bounds = Vec::with_capacity(live.len() + 2);
++    bounds.push(day - 1);
++    bounds.extend(live.iter().map(|r| r.shard_ts_ms()));
++    bounds.push(day + MS_PER_DAY);
++    let gaps: Vec<(i64, i64)> = bounds
++        .windows(2)
++        .filter(|w| w[1] - w[0] > min_gap)
++        .map(|w| (w[0], w[1]))
++        .collect();
++    comp.iter()
++        .filter(|r| {
++            let ts = r.shard_ts_ms();
++            holes.iter().any(|&(a, b)| ts >= a && ts < b)
++                && gaps.iter().any(|&(a, b)| ts > a && ts < b)
++        })
++        .map(|r| {
++            let mut r = *r;
++            let flags = r.index.flags | FLAG_HISTORICAL_BACKFILL;
++            r.index.flags = flags;
++            r
++        })
++        .collect()
++}
++
++/// Merge `live` and `spliced` in ts order (live first on a tie) and mark what is
++/// rewritten: live rows inside `era` unless the shard is already at the stored
++/// cadence (`true` in the result: median in-era spacing `>= s`), and every
++/// spliced row.
++fn classify(live: &[IndexRecord], spliced: &[IndexRecord], era: (i64, i64), s: i64) -> (Vec<Row>, bool) {
++    let in_era = |r: &IndexRecord| (era.0..era.1).contains(&r.shard_ts_ms());
++    let mut gaps: Vec<i64> = live
++        .windows(2)
++        .filter(|w| in_era(&w[0]) && in_era(&w[1]))
++        .map(|w| w[1].shard_ts_ms() - w[0].shard_ts_ms())
++        .collect();
++    let native = !gaps.is_empty() && {
++        let m = gaps.len() / 2;
++        *gaps.select_nth_unstable(m).1 >= s
++    };
++    let mut rows = Vec::with_capacity(live.len() + spliced.len());
++    let (mut i, mut j) = (0, 0);
++    while i < live.len() || j < spliced.len() {
++        if j >= spliced.len() || (i < live.len() && live[i].shard_ts_ms() <= spliced[j].shard_ts_ms()) {
++            rows.push((live[i], !native && in_era(&live[i])));
++            i += 1;
++        } else {
++            rows.push((spliced[j], true));
++            j += 1;
++        }
++    }
++    (rows, native)
++}
++
+ /// Storing instant `kS` whose window `[kS + t - S, kS + t)` holds `ts`.
+ fn storing_instant(ts: i64, s: i64, t: i64) -> i64 {
+     ((ts - t).div_euclid(s) + 1) * s
+ }
+ 
+-/// The day's stored rows (module doc). `src` must be one day's shard, ts non-decreasing.
+-fn downsample(src: &[IndexRecord], day: i64, s: i64, t: i64) -> Result<Vec<IndexRecord>> {
+-    let day_end = day + MS_PER_DAY;
+-    let mut prev = day;
+-    for r in src {
++/// `[i, j]`: the window of rewritten rows starting at `i` (same storing
++/// instant, no copied row between), and the ts of the next copied row (or
++/// `i64::MAX`).
++fn window(rows: &[Row], i: usize, c: Cadence) -> (usize, i64, i64) {
++    let k = storing_instant(rows[i].0.shard_ts_ms(), c.s, c.t);
++    let mut j = i;
++    while j + 1 < rows.len() && rows[j + 1].1 && rows[j + 1].0.shard_ts_ms() < k + c.t {
++        j += 1;
++    }
++    let next_copied = rows[j + 1..].iter().find(|r| !r.1).map_or(i64::MAX, |r| r.0.shard_ts_ms());
++    (j, k, next_copied)
++}
++
++/// The day's stored rows (module doc). `rows` must be one day's, ts non-decreasing.
++fn downsample(rows: &[Row], c: Cadence) -> Result<Vec<IndexRecord>> {
++    let day_end = c.day + MS_PER_DAY;
++    let mut prev = c.day;
++    for (r, _) in rows {
+         let ts = r.shard_ts_ms();
+         ensure!(ts >= prev && ts < day_end, "ts {ts} out of order or outside the day");
+         prev = ts;
+     }
+     let mut gate = DeltaGate::default();
+-    let mut out = Vec::with_capacity(src.len() / (s / t) as usize + 1);
++    let mut out: Vec<IndexRecord> = Vec::with_capacity(rows.len() / (c.s / c.t) as usize + 1);
+     let mut i = 0;
+-    while i < src.len() {
+-        let k = storing_instant(src[i].shard_ts_ms(), s, t);
+-        let mut j = i;
+-        while j + 1 < src.len() && src[j + 1].shard_ts_ms() < k + t {
+-            j += 1;
++    while i < rows.len() {
++        if !rows[i].1 {
++            let r = rows[i].0;
++            ensure!(out.last().is_none_or(|p| p.shard_ts_ms() < r.shard_ts_ms()), "copied row at {} not after the stored one", r.shard_ts_ms());
++            gate.commit(&r);
++            out.push(r);
++            i += 1;
++            continue;
+         }
++        let (j, k, next_copied) = window(rows, i, c);
+         i = j + 1;
+-        let mut c = src[j];
+-        let ts = c.shard_ts_ms();
+-        if ts < k {
+-            if k >= day_end {
+-                break;
+-            }
+-            let mut h = c.header;
+-            h.set_timestamp(from_epoch_ms(k));
+-            c.header = h;
++        let mut cand = rows[j].0;
++        let ts = cand.shard_ts_ms();
++        let stamp = if ts.max(k) < next_copied { ts.max(k) } else { ts };
++        if stamp >= day_end {
++            continue;
++        }
++        if out.last().is_some_and(|p| p.shard_ts_ms() >= stamp) {
++            bail!("rewritten row at {stamp} not after the stored one");
++        }
++        if stamp != ts {
++            let mut h = cand.header;
++            h.set_timestamp(from_epoch_ms(stamp));
++            cand.header = h;
+         }
+-        let flags = c.index.flags & !FLAG_HEARTBEAT_SENTINEL;
+-        c.index.flags = flags;
+-        if let Some(w) = gate.decide(&c, out.is_empty()) {
++        let flags = cand.index.flags & !FLAG_HEARTBEAT_SENTINEL;
++        cand.index.flags = flags;
++        if let Some(w) = gate.decide(&cand, out.is_empty()) {
+             gate.commit(&w);
+             out.push(w);
+         }
+@@ -261,31 +484,45 @@ fn body(r: &IndexRecord) -> [u8; 40] {
+     bytemuck::cast(i)
+ }
+ 
++fn raw(r: &IndexRecord) -> &[u8] {
++    bytemuck::bytes_of(r)
++}
++
+ /// Independent of [`downsample`]'s loop: what any correct output must satisfy.
+-fn verify(src: &[IndexRecord], out: &[IndexRecord], day: i64, s: i64, t: i64) -> Result<()> {
+-    ensure!(out.len() <= src.len() && out.is_empty() == src.is_empty(), "count {} vs source {}", out.len(), src.len());
++fn verify(rows: &[Row], out: &[IndexRecord], c: Cadence) -> Result<()> {
++    let day_end = c.day + MS_PER_DAY;
++    ensure!(out.len() <= rows.len() && out.is_empty() == rows.is_empty(), "count {} vs source {}", out.len(), rows.len());
+     let mut last = i64::MIN;
+     for r in out {
+         let ts = r.shard_ts_ms();
+-        ensure!(ts > last && ts >= day && ts < day + MS_PER_DAY, "stored ts {ts} not strictly increasing inside the day");
+-        ensure!(ts.rem_euclid(s) < t, "stored ts {ts} is not on a storing instant");
++        ensure!(ts > last && ts >= c.day && ts < day_end, "stored ts {ts} not strictly increasing inside the day");
+         last = ts;
+     }
+-    // Two pointers over storing instants: at each one the source's latest body
+-    // is the stored latest body (spot equality), and every stored body is that
++    // Two pointers over source rows: a copied row is stored byte for byte; at
++    // each storing instant of rewritten rows the source's latest body is the
++    // stored latest body (spot equality), and every stored body is that
+     // instant's source body.
+     let (mut o, mut i) = (0usize, 0usize);
+-    while i < src.len() {
+-        let k = storing_instant(src[i].shard_ts_ms(), s, t);
+-        while i + 1 < src.len() && src[i + 1].shard_ts_ms() < k + t {
++    while i < rows.len() {
++        if !rows[i].1 {
++            ensure!(out.get(o).is_some_and(|r| raw(r) == raw(&rows[i].0)), "copied row {} not stored as is", rows[i].0.shard_ts_ms());
++            o += 1;
+             i += 1;
++            continue;
+         }
+-        if k >= day + MS_PER_DAY {
+-            break;
++        let (j, k, next_copied) = window(rows, i, c);
++        let src = rows[j].0;
++        i = j + 1;
++        if k >= day_end && next_copied == i64::MAX {
++            continue;
+         }
+         let mut stored = None;
+-        while o < out.len() && out[o].shard_ts_ms() < k + t {
++        while o < out.len() && out[o].shard_ts_ms() < (k + c.t).min(next_copied) {
+             ensure!(stored.is_none(), "two stored records for instant {k}");
++            let ts = out[o].shard_ts_ms();
++            let on_grid = ts.rem_euclid(c.s) < c.t;
++            let edge = ts == src.shard_ts_ms() && ts.max(k) >= next_copied;
++            ensure!(on_grid || edge, "stored ts {ts} is not on a storing instant");
+             // A sentinel repeats the stored state, and only a sentinel does.
+             let repeat = o.checked_sub(1).is_some_and(|p| state(&out[p]) == state(&out[o]));
+             ensure!(repeat == (out[o].index.flags & FLAG_HEARTBEAT_SENTINEL != 0), "sentinel flag wrong at {k}");
+@@ -293,15 +530,14 @@ fn verify(src: &[IndexRecord], out: &[IndexRecord], day: i64, s: i64, t: i64) ->
+             o += 1;
+         }
+         match stored {
+-            Some(r) => ensure!(body(&r) == body(&src[i]), "stored body at {k} is not the source's"),
++            Some(r) => ensure!(body(&r) == body(&src), "stored body at {k} is not the source's"),
+             None => {
+                 let prior = o.checked_sub(1).map(|p| out[p]).context("no stored record before the first instant")?;
+-                ensure!(state(&prior) == state(&src[i]), "state at {k} lost: stored {:?} vs source {:?}", state(&prior), state(&src[i]));
++                ensure!(state(&prior) == state(&src), "state at {k} lost: stored {:?} vs source {:?}", state(&prior), state(&src));
+             }
+         }
+-        i += 1;
+     }
+-    ensure!(o == out.len(), "{} stored records match no storing instant", out.len() - o);
++    ensure!(o == out.len(), "{} stored records match no source row", out.len() - o);
+     Ok(())
+ }
+ 
+@@ -313,6 +549,7 @@ mod tests {
+     use nxr_sdk::mitch::Index;
+ 
+     const DAY: i64 = 1_764_288_000_000; // 2025-11-28 00:00 UTC
++    const C: Cadence = Cadence { day: DAY, s: 200, t: 50 };
+ 
+     fn rec(ts: i64, bid: f64, flags: u8) -> IndexRecord {
+         let h = MitchHeader::new(message_type::INDEX, 1, from_epoch_ms(ts), 1);
+@@ -321,14 +558,30 @@ mod tests {
+         IndexRecord::new(h, i)
+     }
+ 
++    /// Every row rewritten (the whole day inside the era).
++    fn fast(src: &[IndexRecord]) -> Vec<Row> {
++        src.iter().map(|r| (*r, true)).collect()
++    }
++
++    fn ds(src: &[IndexRecord]) -> Vec<IndexRecord> {
++        let rows = fast(src);
++        let out = downsample(&rows, C).unwrap();
++        verify(&rows, &out, C).unwrap();
++        out
++    }
++
+     fn ts_bid(v: &[IndexRecord]) -> Vec<(i64, f64)> {
+         v.iter().map(|r| (r.shard_ts_ms() - DAY, { r.index.bid })).collect()
+     }
+ 
++    fn bytes(v: &[IndexRecord]) -> &[u8] {
++        bytemuck::cast_slice(v)
++    }
++
+     #[test]
+     fn storing_instants_follow_the_live_rule() {
+         // 50 ms rows with ms jitter; storing instants 0, 200, 400. (Test stamps
+-    // are even ms: a MITCH tick is 16 us, so an odd ms reads back one lower.)
++        // are even ms: a MITCH tick is 16 us, so an odd ms reads back one lower.)
+         assert_eq!(storing_instant(DAY + 1, 200, 50), DAY);
+         assert_eq!(storing_instant(DAY + 49, 200, 50), DAY);
+         assert_eq!(storing_instant(DAY + 50, 200, 50), DAY + 200);
+@@ -347,9 +600,7 @@ mod tests {
+             rec(DAY + 402, 5.0, 0), // storing row of 400
+             rec(DAY + 452, 6.0, 0), // alone in [450, 650): stored at 600
+         ];
+-        let out = downsample(&src, DAY, 200, 50).unwrap();
+-        assert_eq!(ts_bid(&out), vec![(2, 1.0), (202, 3.0), (402, 5.0), (600, 6.0)]);
+-        verify(&src, &out, DAY, 200, 50).unwrap();
++        assert_eq!(ts_bid(&ds(&src)), vec![(2, 1.0), (202, 3.0), (402, 5.0), (600, 6.0)]);
+     }
+ 
+     #[test]
+@@ -361,45 +612,127 @@ mod tests {
+             rec(DAY + 120_002, 1.0, FLAG_HEARTBEAT_SENTINEL),
+             rec(DAY + 210_002, 1.0, 0), // back after the outage, unchanged
+         ];
+-        let out = downsample(&src, DAY, 200, 50).unwrap();
++        let out = ds(&src);
+         let flags: Vec<u8> = out.iter().map(|r| r.index.flags).collect();
+         assert_eq!(ts_bid(&out).iter().map(|x| x.0).collect::<Vec<_>>(), vec![2, 60_002, 120_002, 210_002]);
+         assert_eq!(flags, vec![0, FLAG_HEARTBEAT_SENTINEL, FLAG_HEARTBEAT_SENTINEL, FLAG_HEARTBEAT_SENTINEL]);
+-        verify(&src, &out, DAY, 200, 50).unwrap();
+     }
+ 
+     #[test]
+     fn idempotent_and_shrinks_50ms_rows() {
+         // A moving 50 ms series for 10 min: 4 rows per stored row.
+         let src: Vec<IndexRecord> = (0..12_000).map(|k| rec(DAY + 50 * k + 2, 100.0 + k as f64, 0)).collect();
+-        let once = downsample(&src, DAY, 200, 50).unwrap();
++        let once = ds(&src);
+         assert_eq!(once.len(), 3_001, "instants 0..=600 000");
+-        verify(&src, &once, DAY, 200, 50).unwrap();
+-        let twice = downsample(&once, DAY, 200, 50).unwrap();
+-        assert_eq!(bytemuck::cast_slice::<_, u8>(&once), bytemuck::cast_slice::<_, u8>(&twice));
++        assert_eq!(bytes(&once), bytes(&ds(&once)));
+         // A native 200 ms shard (rows on the instants) is left as is.
+         let native: Vec<IndexRecord> = (0..100).map(|k| rec(DAY + 200 * k + 4, k as f64, 0)).collect();
+-        assert_eq!(bytemuck::cast_slice::<_, u8>(&downsample(&native, DAY, 200, 50).unwrap()), bytemuck::cast_slice::<_, u8>(&native));
++        assert_eq!(bytes(&ds(&native)), bytes(&native));
++    }
++
++    /// An older writer's rows sit at its boot phase (here +150 ms): the window
++    /// rule would move each by 50 ms. The cadence check copies them instead,
++    /// and so does a day outside the era.
++    #[test]
++    fn a_native_cadence_shard_is_never_restamped() {
++        let legacy: Vec<IndexRecord> = (0..300).map(|k| rec(DAY + 200 * k + 150, k as f64, 0)).collect();
++        assert_ne!(bytes(&ds(&legacy)), bytes(&legacy), "the bare rule would shift it");
++        let (rows, native) = classify(&legacy, &[], (i64::MIN, i64::MAX), 200);
++        assert!(native && rows.iter().all(|r| !r.1));
++        assert_eq!(bytes(&downsample(&rows, C).unwrap()), bytes(&legacy));
++        // A 100 ms legacy day (median 100 < 200) before the era: copied.
++        let l100: Vec<IndexRecord> = (0..300).map(|k| rec(DAY + 100 * k + 70, k as f64, 0)).collect();
++        let (rows, native) = classify(&l100, &[], (DAY + MS_PER_DAY, i64::MAX), 200);
++        assert!(!native && rows.iter().all(|r| !r.1));
++        let out = downsample(&rows, C).unwrap();
++        verify(&rows, &out, C).unwrap();
++        assert_eq!(bytes(&out), bytes(&l100));
++    }
++
++    /// The cadence switch mid-day: old 200 ms rows copied, 50 ms rows after
++    /// `era_start` rewritten; at `era_end` the last fast row keeps its own ts
++    /// rather than take an instant past the first copied row.
++    #[test]
++    fn era_bounds_copy_the_outside_and_rewrite_the_inside() {
++        let mut src: Vec<IndexRecord> = (0..10).map(|k| rec(DAY + 200 * k + 130, k as f64, 0)).collect();
++        let start = DAY + 2_000;
++        src.extend((0..40).map(|k| rec(start + 50 * k + 2, 100.0 + k as f64, 0)));
++        let end = start + 2_000; // storing writer from here: rows at kS + 10
++        src.extend((0..5).map(|k| rec(end + 200 * k + 10, 300.0 + k as f64, 0)));
++        let (rows, native) = classify(&src, &[], (start, end), 200);
++        assert!(!native);
++        let out = downsample(&rows, C).unwrap();
++        verify(&rows, &out, C).unwrap();
++        let got = ts_bid(&out);
++        assert_eq!(&got[..10], &ts_bid(&src[..10]), "pre-era rows as they were");
++        assert_eq!(&got[got.len() - 5..], &ts_bid(&src[src.len() - 5..]), "post-era rows as they were");
++        let mid: Vec<i64> = got[10..got.len() - 5].iter().map(|x| x.0).collect();
++        assert!(mid.iter().all(|ts| ts % 200 < 50), "rewritten rows on the grid: {mid:?}");
++        // A fast row whose instant would reach the first copied row keeps its ts.
++        let edge = [rec(DAY + 2, 1.0, 0), rec(DAY + 180, 2.0, 0), rec(DAY + 190, 3.0, 0)];
++        let rows = vec![(edge[0], true), (edge[1], true), (edge[2], false)];
++        let out = downsample(&rows, C).unwrap();
++        verify(&rows, &out, C).unwrap();
++        assert_eq!(ts_bid(&out), vec![(2, 1.0), (180, 2.0), (190, 3.0)]);
++    }
++
++    /// A restart hole: composite rows strictly inside the gap and the hole
++    /// window are spliced, flagged, put on the grid and gated; rows outside
++    /// either are not.
++    #[test]
++    fn splice_fills_only_the_named_hole() {
++        let mut live: Vec<IndexRecord> = (0..20).map(|k| rec(DAY + 50 * k + 2, 1.0 + k as f64, 0)).collect();
++        let resume = DAY + 10_002;
++        live.extend((0..20).map(|k| rec(resume + 50 * k, 50.0 + k as f64, 0)));
++        // merge-idx composite on its own 200 ms grid anchored at +37 ms.
++        let comp: Vec<IndexRecord> = (0..60).map(|k| rec(DAY + 200 * k + 38, 500.0 + (k / 3) as f64, 0)).collect();
++        let spliced = splice_rows(&live, &comp, DAY, &[(DAY + 1_000, DAY + 9_000)], 1_000);
++        assert!(!spliced.is_empty());
++        assert!(spliced.iter().all(|r| {
++            let ts = r.shard_ts_ms();
++            ts >= DAY + 1_000 && ts < DAY + 9_000 && r.index.flags & FLAG_HISTORICAL_BACKFILL != 0
++        }));
++        assert!(splice_rows(&live, &comp, DAY, &[(DAY, DAY + 900)], 1_000).is_empty(), "no gap there");
++        let (rows, _) = classify(&live, &spliced, (i64::MIN, i64::MAX), 200);
++        let out = downsample(&rows, C).unwrap();
++        verify(&rows, &out, C).unwrap();
++        let filled: Vec<&IndexRecord> = out.iter().filter(|r| r.index.flags & FLAG_HISTORICAL_BACKFILL != 0).collect();
++        assert!(!filled.is_empty());
++        assert!(filled.iter().all(|r| r.shard_ts_ms() % 200 < 50), "on the wall-clock grid");
++        assert!(filled.len() < spliced.len(), "unchanged composite rows gated away");
+     }
+ 
+     #[test]
+     fn verify_catches_a_lost_move_and_bad_input() {
+-        let src = [rec(DAY + 2, 1.0, 0), rec(DAY + 52, 2.0, 0)];
+-        let bad = [rec(DAY + 2, 1.0, 0)];
+-        assert!(verify(&src, &bad, DAY, 200, 50).is_err(), "the move to 2.0 must be stored");
+-        let off_grid = [rec(DAY + 2, 1.0, 0), rec(DAY + 120, 2.0, 0)];
+-        assert!(verify(&src, &off_grid, DAY, 200, 50).is_err());
+-        let unsorted = [rec(DAY + 52, 1.0, 0), rec(DAY + 2, 2.0, 0)];
+-        assert!(downsample(&unsorted, DAY, 200, 50).is_err());
+-        let next_day = [rec(DAY + MS_PER_DAY + 2, 1.0, 0)];
+-        assert!(downsample(&next_day, DAY, 200, 50).is_err());
++        let src = fast(&[rec(DAY + 2, 1.0, 0), rec(DAY + 52, 2.0, 0)]);
++        assert!(verify(&src, &[rec(DAY + 2, 1.0, 0)], C).is_err(), "the move to 2.0 must be stored");
++        assert!(verify(&src, &[rec(DAY + 2, 1.0, 0), rec(DAY + 120, 2.0, 0)], C).is_err());
++        let copied = vec![(rec(DAY + 2, 1.0, 0), false)];
++        assert!(verify(&copied, &[rec(DAY + 2, 1.5, 0)], C).is_err(), "a copied row must stay byte-identical");
++        assert!(downsample(&fast(&[rec(DAY + 52, 1.0, 0), rec(DAY + 2, 2.0, 0)]), C).is_err());
++        assert!(downsample(&fast(&[rec(DAY + MS_PER_DAY + 2, 1.0, 0)]), C).is_err());
+     }
+ 
+     #[test]
+     fn a_tail_past_midnight_is_left_to_the_next_day() {
+         let src = [rec(DAY + 2, 1.0, 0), rec(DAY + MS_PER_DAY - 20, 2.0, 0)];
+-        let out = downsample(&src, DAY, 200, 50).unwrap();
+-        assert_eq!(ts_bid(&out), vec![(2, 1.0)]);
+-        verify(&src, &out, DAY, 200, 50).unwrap();
++        assert_eq!(ts_bid(&ds(&src)), vec![(2, 1.0)]);
++    }
++
++    #[test]
++    fn free_space_is_read_and_enforced() {
++        let dir = std::env::temp_dir();
++        assert!(free_bytes(&dir).unwrap() > 0);
++        let a = Args::parse_from(["x", "--input-dir", "/i", "--out-dir", "/o", "--from", "2025-01-01",
++            "--to", "2025-01-01", "--era-start", "0", "--min-free-mb", "1000000000"]);
++        assert!(ensure_room(&a, &dir.join("missing/below"), 1).is_err(), "a petabyte margin never fits");
++    }
++
++    #[test]
++    fn instants_and_windows_parse() {
++        assert_eq!(parse_instant("1764288000000"), Ok(DAY));
++        assert_eq!(parse_instant("2025-11-28T00:00:00Z"), Ok(DAY));
++        assert_eq!(parse_window("2025-11-28T00:00:00Z..1764288001000"), Ok((DAY, DAY + 1_000)));
++        assert!(parse_window("1..1").is_err());
+     }
+ }
+-- 
+2.50.1 (Apple Git-155)
+
+
+From 7e250447f182eec31aa82cadc2ec6a3a5d6ddb0b Mon Sep 17 00:00:00 2001
+From: Paul de Renty <paul@nxrates.com>
+Date: Tue, 1 Dec 2026 01:30:23 +0700
+Subject: [PATCH 3/5] perf(downsample-idx): precompute next copied row
+
+window() scanned the rest of the day for the next copied row per window: quadratic on an all-fast day. Sample BTC 11-29 (1.73M rows): 1.1 s, staged bytes equal to the prior stage, re-run NATIVE; 11-27 (pre-era) UNCHANGED.
+---
+ src/bin/downsample_idx.rs | 23 +++++++++++++++++------
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/src/bin/downsample_idx.rs b/src/bin/downsample_idx.rs
+index f0f3d4a..ced1066 100644
+--- a/src/bin/downsample_idx.rs
++++ b/src/bin/downsample_idx.rs
+@@ -412,17 +412,26 @@ fn storing_instant(ts: i64, s: i64, t: i64) -> i64 {
+     ((ts - t).div_euclid(s) + 1) * s
+ }
+ 
++/// Per row, the ts of the first copied row after it (`i64::MAX` if none).
++fn next_copied_ts(rows: &[Row]) -> Vec<i64> {
++    let mut next = vec![i64::MAX; rows.len()];
++    for i in (0..rows.len().saturating_sub(1)).rev() {
++        let r = rows[i + 1];
++        next[i] = if r.1 { next[i + 1] } else { r.0.shard_ts_ms() };
++    }
++    next
++}
++
+ /// `[i, j]`: the window of rewritten rows starting at `i` (same storing
+ /// instant, no copied row between), and the ts of the next copied row (or
+-/// `i64::MAX`).
+-fn window(rows: &[Row], i: usize, c: Cadence) -> (usize, i64, i64) {
++/// `i64::MAX`), from [`next_copied_ts`].
++fn window(rows: &[Row], next: &[i64], i: usize, c: Cadence) -> (usize, i64, i64) {
+     let k = storing_instant(rows[i].0.shard_ts_ms(), c.s, c.t);
+     let mut j = i;
+     while j + 1 < rows.len() && rows[j + 1].1 && rows[j + 1].0.shard_ts_ms() < k + c.t {
+         j += 1;
+     }
+-    let next_copied = rows[j + 1..].iter().find(|r| !r.1).map_or(i64::MAX, |r| r.0.shard_ts_ms());
+-    (j, k, next_copied)
++    (j, k, next[j])
+ }
+ 
+ /// The day's stored rows (module doc). `rows` must be one day's, ts non-decreasing.
+@@ -434,6 +443,7 @@ fn downsample(rows: &[Row], c: Cadence) -> Result<Vec<IndexRecord>> {
+         ensure!(ts >= prev && ts < day_end, "ts {ts} out of order or outside the day");
+         prev = ts;
+     }
++    let next = next_copied_ts(rows);
+     let mut gate = DeltaGate::default();
+     let mut out: Vec<IndexRecord> = Vec::with_capacity(rows.len() / (c.s / c.t) as usize + 1);
+     let mut i = 0;
+@@ -446,7 +456,7 @@ fn downsample(rows: &[Row], c: Cadence) -> Result<Vec<IndexRecord>> {
+             i += 1;
+             continue;
+         }
+-        let (j, k, next_copied) = window(rows, i, c);
++        let (j, k, next_copied) = window(rows, &next, i, c);
+         i = j + 1;
+         let mut cand = rows[j].0;
+         let ts = cand.shard_ts_ms();
+@@ -502,6 +512,7 @@ fn verify(rows: &[Row], out: &[IndexRecord], c: Cadence) -> Result<()> {
+     // each storing instant of rewritten rows the source's latest body is the
+     // stored latest body (spot equality), and every stored body is that
+     // instant's source body.
++    let next = next_copied_ts(rows);
+     let (mut o, mut i) = (0usize, 0usize);
+     while i < rows.len() {
+         if !rows[i].1 {
+@@ -510,7 +521,7 @@ fn verify(rows: &[Row], out: &[IndexRecord], c: Cadence) -> Result<()> {
+             i += 1;
+             continue;
+         }
+-        let (j, k, next_copied) = window(rows, i, c);
++        let (j, k, next_copied) = window(rows, &next, i, c);
+         let src = rows[j].0;
+         i = j + 1;
+         if k >= day_end && next_copied == i64::MAX {
+-- 
+2.50.1 (Apple Git-155)
+
+
+From be4f49f24ad0f3032e9cdbc8a705d4a885148a03 Mon Sep 17 00:00:00 2001
+From: Paul de Renty <paul@nxrates.com>
+Date: Tue, 1 Dec 2026 02:54:42 +0700
+Subject: [PATCH 4/5] feat(downsample-idx): warn to rebuild s10/renko
+
+---
+ src/bin/downsample_idx.rs | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/src/bin/downsample_idx.rs b/src/bin/downsample_idx.rs
+index ced1066..9b02a28 100644
+--- a/src/bin/downsample_idx.rs
++++ b/src/bin/downsample_idx.rs
+@@ -211,7 +211,7 @@ fn main() -> Result<()> {
+     } else {
+         a.ticker.clone()
+     };
+-    let (mut fail, mut bytes_in, mut bytes_out) = (0u64, 0u64, 0u64);
++    let (mut fail, mut installed, mut bytes_in, mut bytes_out) = (0u64, 0u64, 0u64, 0u64);
+     for id in ids {
+         for date in shard::day_range_inclusive(from, to) {
+             let src = shard::shard_path(&input.join(id.to_string()), date, "idx");
+@@ -221,6 +221,9 @@ fn main() -> Result<()> {
+             let staged = shard::shard_path(&out.join(id.to_string()), date, "idx");
+             match run_one(&a, id, date, &src, &staged) {
+                 Ok((status, n_in, n_out, n_splice)) => {
++                    if status == "INSTALLED" {
++                        installed += 1;
++                    }
+                     bytes_in += n_in as u64 * REC as u64;
+                     bytes_out += n_out as u64 * REC as u64;
+                     println!("{id}\t{date}\t{status}\t{n_in}\t{n_out}\t{}\t{}\t{n_splice}", n_in * REC, n_out * REC);
+@@ -234,6 +237,15 @@ fn main() -> Result<()> {
+     }
+     println!("TOTAL\tin_bytes={bytes_in}\tout_bytes={bytes_out}\treclaim_bytes={}\tfailed={fail}",
+         bytes_in as i64 - bytes_out as i64);
++    if installed > 0 {
++        eprintln!(
++            "WARNING: {installed} .idx shard(s) INSTALLED. Their .s10/.renko still come from the \
++             old rows and now disagree with the new .idx. For every installed day run \
++             `s10-from-idx config.yml <BASE-QUOTE> --to-date <D>` then \
++             `renko-from-idx <BASE> <QUOTE>`, and verify with integrity-check. \
++             See docs/series-factory.md (Storage-cadence rollout runbook)."
++        );
++    }
+     if fail > 0 {
+         std::process::exit(1);
+     }
+-- 
+2.50.1 (Apple Git-155)
+
+
+From c02e8dea71fe22b45defb1af1ae6e2d1427a6538 Mon Sep 17 00:00:00 2001
+From: Paul de Renty <paul@nxrates.com>
+Date: Tue, 1 Dec 2026 08:06:16 +0700
+Subject: [PATCH 5/5] fix(downsample): stage-only, never in place
+
+---
+ src/bin/downsample_idx.rs | 111 ++++++++++++--------------------------
+ 1 file changed, 35 insertions(+), 76 deletions(-)
+
+diff --git a/src/bin/downsample_idx.rs b/src/bin/downsample_idx.rs
+index 9b02a28..0507004 100644
+--- a/src/bin/downsample_idx.rs
++++ b/src/bin/downsample_idx.rs
+@@ -53,14 +53,17 @@
+ //! composite rows strictly inside both, with `FLAG_HISTORICAL_BACKFILL` set.
+ //! They are always rewritten (onto the wall-clock grid: merge-idx anchors its
+ //! cycles at its first record) and pass the same DeltaGate, so splice and
+-//! downsample are one rewrite per day through one installer.
++//! downsample are one rewrite per day in a single pass.
+ //!
+ //! # Safety
+ //!
+ //! - Closed days only (`date < (now - 1 h)` UTC): the live writer owns today
+ //!   and takes late frames into yesterday until ~00:30.
+-//! - Never writes the input in place. Stage mode writes `<out-dir>/<id>/<date>.idx`
+-//!   (tmp + fsync + rename + dir fsync), `--out-dir` must lie outside `--input-dir`.
++//! - Never writes the input in place. It only writes new shards to
++//!   `<out-dir>/<id>/<date>.idx` (tmp + fsync + rename + dir fsync);
++//!   `--out-dir` must lie outside `--input-dir`. Swapping a staged shard over
++//!   the live one is an EXTERNAL installer step (owner rule: new files,
++//!   never in place), done with its own backup and verification.
+ //! - Every staged shard is verified before it is written: strictly increasing
+ //!   ts inside the day, every copied row present byte for byte, every
+ //!   rewritten stamp on a storing instant (or its own ts before a copied row),
+@@ -68,27 +71,18 @@
+ //!   state equals the source state (spot equality); count never above the
+ //!   source's.
+ //! - Free space: before each write, the target filesystem must keep
+-//!   `--min-free-mb` beyond that write (staged copy, backup, install tmp).
+-//!   Staging adds ~25% of each 50 ms shard and a backup on the same volume
+-//!   keeps 100% of it: usage RISES until backups and staging are deleted.
+-//!   Prefer `--backup-dir` on another volume, and go day by day: stage,
+-//!   install, check, delete that day's backup and staging.
+-//! - `--install` recomputes from the CURRENT input and installs only when the
+-//!   staged bytes are identical to that result (so the source did not move
+-//!   since staging): original copied to `--backup-dir/<id>/<date>.idx` and read
+-//!   back (or `--no-backup`; not on a node's first run), staged bytes written
+-//!   beside it as `<date>.idx.tmp`, fsync, renamed over it, dir fsync, read
+-//!   back; the ticker's `manifest.json` entry is re-read and upserted right
+-//!   before its write. Do not install within 5 min of 00:00 UTC (the live
+-//!   writer rewrites manifests at rotation) or while a shard-writing Job runs.
++//!   `--min-free-mb` beyond that write. Staging adds ~25% of each 50 ms shard:
++//!   usage RISES until the staging is deleted after the external install.
++//!   Go day by day: stage, install externally, check, delete that day's
++//!   staging.
+ //!
+ //! ```sh
+ //! downsample-idx --input-dir /data/indexes --out-dir /data/reports/ds200/indexes \
+ //!     --from 2026-11-28 --to 2026-11-30 --era-start 2026-11-28T04:38:00Z \
+ //!     [--era-end <roll of the storing writer>] [--ticker ID].. [--interval-ms 200 --tick-ms 50] \
+ //!     [--splice-dir /data/reports/splice --hole 2026-11-29T00:00:25Z..2026-11-29T00:00:45Z]..
+-//! downsample-idx ... --install --backup-dir /other-volume/ds200/backup   # or --no-backup
+ //! ```
++//! Exits after staging; the swap over the live root is a separate installer.
+ //! Prints one TSV row per shard (`id date status in_n out_n in_bytes out_bytes
+ //! spliced`) and a total; exit 1 if any shard failed.
+ 
+@@ -105,7 +99,7 @@ use std::path::{Path, PathBuf};
+ #[derive(Parser, Debug)]
+ #[command(about = "Rewrite closed-day .idx shards to the stored cadence (staged, verified).")]
+ struct Args {
+-    /// `indexes/` root holding `<ticker_id>/<YYYY-MM-DD>.idx`. Read-only unless `--install`.
++    /// `indexes/` root holding `<ticker_id>/<YYYY-MM-DD>.idx`. Read-only.
+     #[arg(long)]
+     input_dir: PathBuf,
+     /// Staging `indexes/` root for the rewritten shards (outside `--input-dir`).
+@@ -147,15 +141,6 @@ struct Args {
+     /// Space every write must leave free on its filesystem, MiB.
+     #[arg(long, default_value_t = 4_096)]
+     min_free_mb: u64,
+-    /// Install staged shards over the input (see module doc).
+-    #[arg(long)]
+-    install: bool,
+-    /// `--install`: keep each original here first (best on another volume).
+-    #[arg(long)]
+-    backup_dir: Option<PathBuf>,
+-    /// `--install` without a backup (the space comes back at once).
+-    #[arg(long)]
+-    no_backup: bool,
+ }
+ 
+ fn parse_instant(s: &str) -> Result<i64, String> {
+@@ -183,17 +168,10 @@ fn main() -> Result<()> {
+     ensure!(a.tick_ms > 0 && a.tick_ms % 2 == 0 && a.interval_ms >= a.tick_ms && a.interval_ms % a.tick_ms == 0,
+         "--interval-ms must be a multiple of an even --tick-ms");
+     ensure!(a.era_end.is_none_or(|e| e > a.era_start), "--era-end must follow --era-start");
+-    ensure!(!a.install || (a.backup_dir.is_some() != a.no_backup), "--install needs exactly one of --backup-dir, --no-backup");
+     let input = fs::canonicalize(&a.input_dir).with_context(|| a.input_dir.display().to_string())?;
+     fs::create_dir_all(&a.out_dir)?;
+     let out = fs::canonicalize(&a.out_dir)?;
+     ensure!(!out.starts_with(&input) && !input.starts_with(&out), "--out-dir and --input-dir must not nest");
+-    if let Some(b) = &a.backup_dir {
+-        fs::create_dir_all(b)?;
+-        let b = fs::canonicalize(b)?;
+-        ensure!(!b.starts_with(&input) && !b.starts_with(&out) && !out.starts_with(&b),
+-            "--backup-dir must lie outside --input-dir and --out-dir");
+-    }
+     if let Some(sp) = &a.splice_dir {
+         let sp = fs::canonicalize(sp).with_context(|| sp.display().to_string())?;
+         ensure!(!sp.starts_with(&input) && !input.starts_with(&sp), "--splice-dir and --input-dir must not nest");
+@@ -211,7 +189,7 @@ fn main() -> Result<()> {
+     } else {
+         a.ticker.clone()
+     };
+-    let (mut fail, mut installed, mut bytes_in, mut bytes_out) = (0u64, 0u64, 0u64, 0u64);
++    let (mut fail, mut staged_n, mut bytes_in, mut bytes_out) = (0u64, 0u64, 0u64, 0u64);
+     for id in ids {
+         for date in shard::day_range_inclusive(from, to) {
+             let src = shard::shard_path(&input.join(id.to_string()), date, "idx");
+@@ -221,8 +199,8 @@ fn main() -> Result<()> {
+             let staged = shard::shard_path(&out.join(id.to_string()), date, "idx");
+             match run_one(&a, id, date, &src, &staged) {
+                 Ok((status, n_in, n_out, n_splice)) => {
+-                    if status == "INSTALLED" {
+-                        installed += 1;
++                    if status == "STAGED" {
++                        staged_n += 1;
+                     }
+                     bytes_in += n_in as u64 * REC as u64;
+                     bytes_out += n_out as u64 * REC as u64;
+@@ -237,12 +215,12 @@ fn main() -> Result<()> {
+     }
+     println!("TOTAL\tin_bytes={bytes_in}\tout_bytes={bytes_out}\treclaim_bytes={}\tfailed={fail}",
+         bytes_in as i64 - bytes_out as i64);
+-    if installed > 0 {
++    if staged_n > 0 {
+         eprintln!(
+-            "WARNING: {installed} .idx shard(s) INSTALLED. Their .s10/.renko still come from the \
+-             old rows and now disagree with the new .idx. For every installed day run \
++            "NOTE: {staged_n} .idx shard(s) STAGED under the out-dir; the live root is untouched. \
++             Swap them in with the external installer, then for every swapped day run \
+              `s10-from-idx config.yml <BASE-QUOTE> --to-date <D>` then \
+-             `renko-from-idx <BASE> <QUOTE>`, and verify with integrity-check. \
++             `renko-from-idx config.yml <BASE> <QUOTE>`, and verify with integrity-check. \
+              See docs/series-factory.md (Storage-cadence rollout runbook)."
+         );
+     }
+@@ -308,43 +286,10 @@ fn run_one(a: &Args, id: u64, date: chrono::NaiveDate, src: &Path, staged: &Path
+     let backfilled = |v: &[IndexRecord]| v.iter().filter(|r| r.index.flags & FLAG_HISTORICAL_BACKFILL != 0).count();
+     let n_splice = backfilled(&out).saturating_sub(backfilled(recs));
+     if out_bytes == bytes.as_slice() {
+-        // An install killed between the shard and its manifest heals here.
+-        if a.install {
+-            refresh_manifest(src, date)?;
+-        }
+         return Ok((if native { "NATIVE" } else { "UNCHANGED" }, recs.len(), out.len(), 0));
+     }
+-    if !a.install {
+-        write_checked(a, staged, out_bytes)?;
+-        return Ok(("STAGED", recs.len(), out.len(), n_splice));
+-    }
+-    let have = fs::read(staged).with_context(|| format!("no staged shard {}", staged.display()))?;
+-    ensure!(have == out_bytes, "staged shard differs from a fresh run on the live one: re-stage");
+-    if let Some(b) = &a.backup_dir {
+-        let dst = shard::shard_path(&b.join(id.to_string()), date, "idx");
+-        if dst.exists() {
+-            ensure!(fs::read(&dst)? == bytes, "backup {} exists with other bytes", dst.display());
+-        } else {
+-            write_checked(a, &dst, &bytes)?;
+-        }
+-    }
+-    write_checked(a, src, out_bytes)?;
+-    refresh_manifest(src, date)?;
+-    Ok(("INSTALLED", recs.len(), out.len(), n_splice))
+-}
+-
+-/// Re-read the ticker's live manifest and upsert this day's entry when it
+-/// does not describe the shard on disk. No manifest: nothing to keep in step.
+-fn refresh_manifest(src: &Path, date: chrono::NaiveDate) -> Result<()> {
+-    let mpath = shard::manifest_path(src.parent().context("shard parent")?);
+-    if let Some(mut m) = shard::read_manifest(&mpath)? {
+-        let e = shard::shard_entry::<IndexRecord>(date, src)?;
+-        if !m.shards.iter().any(|x| x.date == e.date && x.sha256 == e.sha256) {
+-            m.upsert(e);
+-            shard::write_manifest(&mpath, &m)?;
+-        }
+-    }
+-    Ok(())
++    write_checked(a, staged, out_bytes)?;
++    Ok(("STAGED", recs.len(), out.len(), n_splice))
+ }
+ 
+ /// One day's grid: day start, stored cadence `s`, source row spacing `t`.
+@@ -758,4 +703,18 @@ mod tests {
+         assert_eq!(parse_window("2025-11-28T00:00:00Z..1764288001000"), Ok((DAY, DAY + 1_000)));
+         assert!(parse_window("1..1").is_err());
+     }
++
++    #[test]
++    fn cli_stages_only_never_installs_in_place() {
++        let base = ["downsample-idx", "--input-dir", "in", "--out-dir", "out",
++            "--from", "2025-11-28", "--to", "2025-11-28", "--era-start", "0"];
++        assert!(Args::try_parse_from(base).is_ok());
++        // The owner rule is "new files, never in place": no in-place install flag.
++        let bad: &[&[&str]] = &[&["--install"], &["--backup-dir", "/x"], &["--no-backup"]];
++        for flags in bad {
++            let mut argv = base.to_vec();
++            argv.extend_from_slice(flags);
++            assert!(Args::try_parse_from(argv).is_err(), "{flags:?} must not be a flag");
++        }
++    }
+ }
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,9 @@
+ref	tip	base	subjects
+local__fix/dq-audit-calibration-2	ef25aa711edfa405dc952054dad900b58cb70031	265246e3c500	fix(deps): zip 9 entry names are fallible | fix(dq-audit): peg-identity stables, sessions, enumeration | chore(deps): bump zip to 9
+origin__chore/zip-9	0e4132dfe1ea8e70a7fd7c879b37c6c0f49206f3	265246e3c500	chore(deps): bump zip to 9
+origin__feat/basis-replay-1201	4c6e232c7c08e21772af550692014d158c460eab	7c640fd5a6ec	feat(evm): add strict HyperSync swap parser
+origin__feat/idx-200ms-storage-1130	c02e8dea71fe22b45defb1af1ae6e2d1427a6538	265246e3c500	fix(downsample): stage-only, never in place | feat(downsample-idx): warn to rebuild s10/renko | perf(downsample-idx): precompute next copied row
+origin__feat/idx-hole-splice-1201	bb4955338a92ac486ffaef6bab0ee5dc35872fe1	265246e3c500	fix(idx): interpolate stored basis for hole fills | feat(idx): splice holes from onchain basis
+origin__fix/dq-audit-calibration	0106a715d7c71e4c34e91eb777d6263345328b00	265246e3c500	wip(dq-audit): stable gate by peg identity
+origin__fix/unregister-buidl	607449f240ddf1aa6e1ae1d02874fc7140e68b9a	265246e3c500	fix(config): unregister BUIDL, no id or source
+tag__archive/backfill-native-s10	db6af4ce128666a9a1bf32586020e3fdb12b8cda	919337bb0c09	fix(backfill): bind resume, keep live manifest | fix(backfill): bind apply to dry run, undo manifest | fix(backfill): per-bar band gate, journaled apply

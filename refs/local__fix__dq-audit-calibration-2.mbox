@@ -1,0 +1,1234 @@
+From 0e4132dfe1ea8e70a7fd7c879b37c6c0f49206f3 Mon Sep 17 00:00:00 2001
+From: Paul de Renty <paul@nxrates.com>
+Date: Mon, 23 Nov 2026 00:37:28 +0700
+Subject: [PATCH 1/3] chore(deps): bump zip to 9
+
+---
+ Cargo.lock | 285 +++++++++++++++++++++++++++++------------------------
+ Cargo.toml |   2 +-
+ 2 files changed, 155 insertions(+), 132 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 701ff47..c33e11e 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10,13 +10,13 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+ 
+ [[package]]
+ name = "aes"
+-version = "0.8.4"
++version = "0.9.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
++checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+ dependencies = [
+- "cfg-if",
+  "cipher",
+- "cpufeatures 0.2.17",
++ "cpubits",
++ "cpufeatures 0.3.1",
+ ]
+ 
+ [[package]]
+@@ -108,15 +108,6 @@ version = "1.0.104"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+ 
+-[[package]]
+-name = "arbitrary"
+-version = "1.4.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
+-dependencies = [
+- "derive_arbitrary",
+-]
+-
+ [[package]]
+ name = "async-compression"
+ version = "0.4.51"
+@@ -202,6 +193,16 @@ dependencies = [
+  "generic-array",
+ ]
+ 
++[[package]]
++name = "block-buffer"
++version = "0.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
++dependencies = [
++ "hybrid-array",
++ "zeroize",
++]
++
+ [[package]]
+ name = "brotli-decompressor"
+ version = "5.0.3"
+@@ -269,12 +270,6 @@ dependencies = [
+  "syn 2.0.117",
+ ]
+ 
+-[[package]]
+-name = "byteorder"
+-version = "1.5.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+-
+ [[package]]
+ name = "bytes"
+ version = "1.11.1"
+@@ -283,21 +278,11 @@ checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
+ 
+ [[package]]
+ name = "bzip2"
+-version = "0.5.2"
++version = "0.6.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "49ecfb22d906f800d4fe833b6282cf4dc1c298f5057ca0b5445e5c209735ca47"
++checksum = "f3a53fac24f34a81bc9954b5d6cfce0c21e18ec6959f44f56e8e90e4bb7c346c"
+ dependencies = [
+- "bzip2-sys",
+-]
+-
+-[[package]]
+-name = "bzip2-sys"
+-version = "0.1.13+1.0.8"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "225bff33b2141874fe80d71e07d6eec4f85c5c216453dd96388240f96e1acc14"
+-dependencies = [
+- "cc",
+- "pkg-config",
++ "libbz2-rs-sys",
+ ]
+ 
+ [[package]]
+@@ -351,11 +336,11 @@ dependencies = [
+ 
+ [[package]]
+ name = "cipher"
+-version = "0.4.4"
++version = "0.5.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
++checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
+ dependencies = [
+- "crypto-common",
++ "crypto-common 0.2.2",
+  "inout",
+ ]
+ 
+@@ -408,6 +393,12 @@ dependencies = [
+  "cc",
+ ]
+ 
++[[package]]
++name = "cmov"
++version = "0.5.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
++
+ [[package]]
+ name = "coarsetime"
+ version = "0.1.37"
+@@ -452,11 +443,17 @@ version = "0.4.34"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "2ebdda89edc534bf8d5dd2857562633b6495557e5846552ade994b99ed13c36a"
+ 
++[[package]]
++name = "const-oid"
++version = "0.10.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
++
+ [[package]]
+ name = "constant_time_eq"
+-version = "0.3.1"
++version = "0.4.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7c74b8349d32d297c9134b8c88677813a227df8f779daa29bfc29c183fe3dca6"
++checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+ 
+ [[package]]
+ name = "core-foundation"
+@@ -474,6 +471,12 @@ version = "0.8.7"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
+ 
++[[package]]
++name = "cpubits"
++version = "0.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
++
+ [[package]]
+ name = "cpufeatures"
+ version = "0.2.17"
+@@ -492,21 +495,6 @@ dependencies = [
+  "libc",
+ ]
+ 
+-[[package]]
+-name = "crc"
+-version = "3.4.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
+-dependencies = [
+- "crc-catalog",
+-]
+-
+-[[package]]
+-name = "crc-catalog"
+-version = "2.4.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "19d374276b40fb8bbdee95aef7c7fa6b5316ec764510eb64b8dd0e2ed0d7e7f5"
+-
+ [[package]]
+ name = "crc32fast"
+ version = "1.5.0"
+@@ -551,6 +539,15 @@ dependencies = [
+  "typenum",
+ ]
+ 
++[[package]]
++name = "crypto-common"
++version = "0.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
++dependencies = [
++ "hybrid-array",
++]
++
+ [[package]]
+ name = "csv"
+ version = "1.4.0"
+@@ -572,6 +569,15 @@ dependencies = [
+  "memchr",
+ ]
+ 
++[[package]]
++name = "ctutils"
++version = "0.4.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f"
++dependencies = [
++ "cmov",
++]
++
+ [[package]]
+ name = "curve25519-dalek"
+ version = "4.1.3"
+@@ -627,25 +633,27 @@ dependencies = [
+ ]
+ 
+ [[package]]
+-name = "derive_arbitrary"
+-version = "1.4.2"
++name = "digest"
++version = "0.10.7"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1e567bd82dcff979e4b03460c307b3cdc9e96fde3d73bed1496d2bc75d9dd62a"
++checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
+ dependencies = [
+- "proc-macro2",
+- "quote",
+- "syn 2.0.117",
++ "block-buffer 0.10.4",
++ "crypto-common 0.1.7",
++ "subtle",
+ ]
+ 
+ [[package]]
+ name = "digest"
+-version = "0.10.7"
++version = "0.11.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
++checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+ dependencies = [
+- "block-buffer",
+- "crypto-common",
+- "subtle",
++ "block-buffer 0.12.1",
++ "const-oid",
++ "crypto-common 0.2.2",
++ "ctutils",
++ "zeroize",
+ ]
+ 
+ [[package]]
+@@ -707,6 +715,7 @@ checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
+ dependencies = [
+  "crc32fast",
+  "miniz_oxide",
++ "zlib-rs",
+ ]
+ 
+ [[package]]
+@@ -822,11 +831,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
+ dependencies = [
+  "cfg-if",
+- "js-sys",
+  "libc",
+  "r-efi 5.3.0",
+  "wasip2",
+- "wasm-bindgen",
+ ]
+ 
+ [[package]]
+@@ -892,7 +899,16 @@ version = "0.12.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+ dependencies = [
+- "digest",
++ "digest 0.10.7",
++]
++
++[[package]]
++name = "hmac"
++version = "0.13.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
++dependencies = [
++ "digest 0.11.3",
+ ]
+ 
+ [[package]]
+@@ -940,6 +956,15 @@ version = "1.0.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+ 
++[[package]]
++name = "hybrid-array"
++version = "0.4.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3944cf8cf766b40e2a1a333ee5e9b563f854d5fa49d6a8ca2764e97c6eddb214"
++dependencies = [
++ "typenum",
++]
++
+ [[package]]
+ name = "hyper"
+ version = "1.12.0"
+@@ -1138,11 +1163,11 @@ dependencies = [
+ 
+ [[package]]
+ name = "inout"
+-version = "0.1.4"
++version = "0.2.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
++checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+ dependencies = [
+- "generic-array",
++ "hybrid-array",
+ ]
+ 
+ [[package]]
+@@ -1249,6 +1274,12 @@ version = "1.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
+ 
++[[package]]
++name = "libbz2-rs-sys"
++version = "0.2.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a5314d1d545fce0307c770d791adf20d997e0b63b64e1ffeed8a920e290eabe4"
++
+ [[package]]
+ name = "libc"
+ version = "0.2.183"
+@@ -1299,24 +1330,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
+ 
+ [[package]]
+-name = "lzma-rs"
+-version = "0.3.0"
++name = "lzma-rust2"
++version = "0.21.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "297e814c836ae64db86b36cf2a557ba54368d03f6afcd7d947c266692f71115e"
++checksum = "fde178a3caf126c440fa15628147772d8ee590a39477d711353fbe2e58a73a5b"
+ dependencies = [
+- "byteorder",
+- "crc",
+-]
+-
+-[[package]]
+-name = "lzma-sys"
+-version = "0.1.20"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "5fda04ab3764e6cde78b9974eec4f779acaba7c4e84b36eca3cf77c581b85d27"
+-dependencies = [
+- "cc",
+- "libc",
+- "pkg-config",
++ "sha2 0.11.1",
+ ]
+ 
+ [[package]]
+@@ -1424,7 +1443,7 @@ dependencies = [
+  "serde",
+  "serde_json",
+  "serde_yml",
+- "sha2",
++ "sha2 0.10.9",
+  "sha3",
+  "tokio",
+  "tracing",
+@@ -1443,7 +1462,7 @@ dependencies = [
+  "flate2",
+  "fs2",
+  "hex",
+- "hmac",
++ "hmac 0.12.1",
+  "http",
+  "libc",
+  "memmap2",
+@@ -1451,7 +1470,7 @@ dependencies = [
+  "serde",
+  "serde_json",
+  "serde_yml",
+- "sha2",
++ "sha2 0.10.9",
+  "tokio",
+  "tracing",
+  "tracing-subscriber",
+@@ -1490,12 +1509,12 @@ dependencies = [
+ 
+ [[package]]
+ name = "pbkdf2"
+-version = "0.12.2"
++version = "0.13.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
++checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
+ dependencies = [
+- "digest",
+- "hmac",
++ "digest 0.11.3",
++ "hmac 0.13.0",
+ ]
+ 
+ [[package]]
+@@ -1537,6 +1556,12 @@ version = "0.2.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
+ 
++[[package]]
++name = "ppmd-rust"
++version = "1.5.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cd4acc8d264ea385db64ccfdcdfd5909ee9eda0975666723d59f3bfec80b3611"
++
+ [[package]]
+ name = "ppv-lite86"
+ version = "0.2.21"
+@@ -2068,13 +2093,13 @@ dependencies = [
+ 
+ [[package]]
+ name = "sha1"
+-version = "0.10.6"
++version = "0.11.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba"
++checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+ dependencies = [
+  "cfg-if",
+- "cpufeatures 0.2.17",
+- "digest",
++ "cpufeatures 0.3.1",
++ "digest 0.11.3",
+ ]
+ 
+ [[package]]
+@@ -2085,7 +2110,18 @@ checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+ dependencies = [
+  "cfg-if",
+  "cpufeatures 0.2.17",
+- "digest",
++ "digest 0.10.7",
++]
++
++[[package]]
++name = "sha2"
++version = "0.11.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
++dependencies = [
++ "cfg-if",
++ "cpufeatures 0.3.1",
++ "digest 0.11.3",
+ ]
+ 
+ [[package]]
+@@ -2094,7 +2130,7 @@ version = "0.10.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
+ dependencies = [
+- "digest",
++ "digest 0.10.7",
+  "keccak",
+ ]
+ 
+@@ -2263,6 +2299,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "743bd48c283afc0388f9b8827b976905fb217ad9e647fae3a379a9283c4def2c"
+ dependencies = [
+  "deranged",
++ "js-sys",
+  "num-conv",
+  "powerfmt",
+  "serde_core",
+@@ -2478,6 +2515,12 @@ version = "2.1.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
+ 
++[[package]]
++name = "typed-path"
++version = "0.12.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "54ec2755506471f54baf5e4bb5499d8e510cc1caf271270e778a736bd2d7336c"
++
+ [[package]]
+ name = "typenum"
+ version = "1.19.0"
+@@ -2877,15 +2920,6 @@ version = "0.6.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "9edde0db4769d2dc68579893f2306b26c6ecfbe0ef499b013d731b7b9247e0b9"
+ 
+-[[package]]
+-name = "xz2"
+-version = "0.1.7"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "388c44dc09d76f1536602ead6d325eb532f5c122f17782bd57fb47baeeb767e2"
+-dependencies = [
+- "lzma-sys",
+-]
+-
+ [[package]]
+ name = "yoke"
+ version = "0.8.1"
+@@ -2955,20 +2989,6 @@ name = "zeroize"
+ version = "1.8.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
+-dependencies = [
+- "zeroize_derive",
+-]
+-
+-[[package]]
+-name = "zeroize_derive"
+-version = "1.4.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "85a5b4158499876c763cb03bc4e49185d3cccbabb15b33c627f7884f43db852e"
+-dependencies = [
+- "proc-macro2",
+- "quote",
+- "syn 2.0.117",
+-]
+ 
+ [[package]]
+ name = "zerotrie"
+@@ -3005,34 +3025,37 @@ dependencies = [
+ 
+ [[package]]
+ name = "zip"
+-version = "2.4.2"
++version = "9.0.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "fabe6324e908f85a1c52063ce7aa26b68dcb7eb6dbc83a2d148403c9bc3eba50"
++checksum = "711e8c9646791c49b7eb799a19c4ae70a9b8372ddc6a1fa4778defd1e2aa5d5e"
+ dependencies = [
+  "aes",
+- "arbitrary",
+  "bzip2",
+  "constant_time_eq",
+  "crc32fast",
+- "crossbeam-utils",
+  "deflate64",
+- "displaydoc",
+  "flate2",
+- "getrandom 0.3.4",
+- "hmac",
++ "getrandom 0.4.3",
++ "hmac 0.13.0",
+  "indexmap",
+- "lzma-rs",
++ "lzma-rust2",
+  "memchr",
+  "pbkdf2",
++ "ppmd-rust",
+  "sha1",
+- "thiserror",
+  "time",
+- "xz2",
++ "typed-path",
+  "zeroize",
+  "zopfli",
+  "zstd",
+ ]
+ 
++[[package]]
++name = "zlib-rs"
++version = "0.6.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
++
+ [[package]]
+ name = "zmij"
+ version = "1.0.21"
+diff --git a/Cargo.toml b/Cargo.toml
+index 7734b8b..9f80129 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -121,7 +121,7 @@ serde_yml = "0.0.12"
+ # CSV parsing
+ csv = "1.3"
+ # ZIP compression for Binance data
+-zip = "2.2"
++zip = "9"
+ # GZIP compression for Bybit data
+ flate2 = "1.0"
+ # Logging
+-- 
+2.50.1 (Apple Git-155)
+
+
+From d6f08296d77dd427cde3e39d76a69293c7d9efff Mon Sep 17 00:00:00 2001
+From: Paul de Renty <paul@nxrates.com>
+Date: Mon, 23 Nov 2026 00:37:11 +0700
+Subject: [PATCH 2/3] fix(dq-audit): peg-identity stables, sessions,
+ enumeration
+
+Stables by peg identity: both legs in cexs.pegged or cexs.usd_aliases
+(name, MITCH id, aliases), never by volatility; unregistered leg = not
+stable.
+Sessions map shared by the OUTAGE classifier and K4: closed-session and
+recurring-break gaps are not outages, zero-tick runs count in session.
+Ticker set from config (symbols plus oracle providers), with
+orphan_dirs and not_relayed in the report.
+---
+ src/bin/data_quality_audit.rs | 435 ++++++++++++++++++++++++++++------
+ 1 file changed, 358 insertions(+), 77 deletions(-)
+
+diff --git a/src/bin/data_quality_audit.rs b/src/bin/data_quality_audit.rs
+index a6f368e..8848deb 100644
+--- a/src/bin/data_quality_audit.rs
++++ b/src/bin/data_quality_audit.rs
+@@ -55,7 +55,7 @@ use std::collections::BTreeSet;
+ use std::path::{Path, PathBuf};
+ 
+ use anyhow::{Context, Result};
+-use chrono::{Duration, NaiveDate, Utc};
++use chrono::{Datelike, Duration, NaiveDate, Utc};
+ use clap::Parser;
+ use rayon::prelude::*;
+ use serde::Serialize;
+@@ -200,7 +200,12 @@ struct TargetResolver {
+     cal: Option<nxr_sdk::pipeline_config::CalibrationYml>,
+     crypto_majors: Vec<String>,
+     stablecoins: Vec<String>,
++    /// `cexs.usd_aliases`: the raw-USD leg of a peg (with `stablecoins`).
++    usd_aliases: Vec<String>,
+     fx_majors: Vec<String>,
++    /// Configured native ticker ids (`NxrConfig::symbols` ∪ oracle provider
++    /// symbols); `None` when config.yml failed to load.
++    native_ids: Option<BTreeSet<u64>>,
+ }
+ 
+ impl TargetResolver {
+@@ -223,6 +228,8 @@ impl TargetResolver {
+                         DEFAULT_CRYPTO_MAJORS,
+                     )),
+                     stablecoins: to_owned(effective_list(&yml.cexs.pegged, DEFAULT_STABLECOINS)),
++                    usd_aliases: to_owned(effective_list(&yml.cexs.usd_aliases, &["USD"])),
++                    native_ids: Some(configured_native_ids(&yml)),
+                     fx_majors: to_owned(effective_list(&yml.cexs.fx_majors, DEFAULT_FX_MAJORS)),
+                 }
+             }
+@@ -230,7 +237,9 @@ impl TargetResolver {
+                 cal: None,
+                 crypto_majors: Vec::new(),
+                 stablecoins: Vec::new(),
++                usd_aliases: Vec::new(),
+                 fx_majors: Vec::new(),
++                native_ids: None,
+             },
+         }
+     }
+@@ -267,23 +276,64 @@ impl TargetResolver {
+         Some(cal.target_for_pair_classed(&pair, class.as_key()))
+     }
+ 
+-    /// Whether `ticker_id` is a known stable/pegged pair by IDENTITY (asset-class
+-    /// bucket = `crypto_stable`), independent of any volatility inference. Used
+-    /// by the stuck-feed gate so a frozen non-stable feed cannot excuse itself
+-    /// via the vol-derived `crypto_stable` flag. Unknown pair (unresolvable id)
+-    /// → `false` (treat as non-stable; a flatline there is still suspicious).
++    /// Whether `ticker_id` is a stable pair by PEG identity: both legs redeem
++    /// against the same numeraire (`PegClass::SameNumeraire`, the arm of
++    /// `server::signed::peg_class_of_ticker` that `is_known_stable` and the
++    /// sigma floor share), never by volatility. Unregistered leg -> `false`.
+     fn is_known_stable(&self, ticker_id: u64) -> bool {
+-        use nxr_sdk::asset_class::{bucket_for_pair, AssetClassBucket};
+-        let Some(pair) = Self::pair_sym(ticker_id) else {
+-            return false;
+-        };
+-        let cm: Vec<&str> = self.crypto_majors.iter().map(String::as_str).collect();
+-        let sc: Vec<&str> = self.stablecoins.iter().map(String::as_str).collect();
+-        let fm: Vec<&str> = self.fx_majors.iter().map(String::as_str).collect();
+-        bucket_for_pair(&pair, ticker_id, &cm, &sc, &fm) == AssetClassBucket::CryptoStable
++        same_numeraire(ticker_id, &self.stablecoins, &self.usd_aliases)
+     }
+ }
+ 
++/// Both legs of `ticker_id` answer to `cexs.pegged ∪ cexs.usd_aliases`,
++/// matched on the asset record (name, packed MITCH id, aliases) so an alias
++/// spelling classifies like the canonical one.
++fn same_numeraire(ticker_id: u64, pegged: &[String], usd_aliases: &[String]) -> bool {
++    let (base, quote) = nxr_sdk::resolve::ticker_assets(ticker_id);
++    let leg = |a: &nxr_sdk::mitch::ticker::Asset| {
++        let packed = nxr_sdk::mitch::ticker::pack_asset(a.class, a.class_id).to_string();
++        pegged.iter().chain(usd_aliases).any(|s| {
++            s.eq_ignore_ascii_case(&a.name)
++                || *s == packed
++                || a.aliases.split('|').any(|x| s.eq_ignore_ascii_case(x))
++        })
++    };
++    matches!((base, quote), (Some(b), Some(q)) if leg(b) && leg(q))
++}
++
++/// Native ticker ids from config, not from disk (NODE_ARCHITECTURE.md §2):
++/// `NxrConfig::symbols` ∪ `oracles.providers.*.symbols`. Same union as the
++/// materialization gate (`core/src/main.rs` `native_ids`); unresolvable
++/// symbols are skipped.
++fn configured_native_ids(yml: &nxr_sdk::pipeline_config::PipelineYml) -> BTreeSet<u64> {
++    use nxr_sdk::config::NxrConfig;
++    use nxr_sdk::pipeline_config::ConfigHint;
++    let cfg = NxrConfig::from_env_with_hint(ConfigHint::Bin);
++    cfg.symbols
++        .split(',')
++        .map(str::trim)
++        .filter(|s| !s.is_empty())
++        .map(str::to_string)
++        .chain(yml.relay_symbols())
++        .filter_map(|s| nxr_sdk::try_resolve_ticker_id(&s))
++        .collect()
++}
++
++/// Split ids into `(audit, orphan_dir, not_relayed)`: configured with a dir are
++/// audited; dirs not in config are `orphan_dir` (cleanup list, no verdict);
++/// configured ids with no dir are `not_relayed` (no verdict).
++fn plan_enumeration(
++    configured: &BTreeSet<u64>,
++    on_disk: &[u64],
++) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
++    let disk: BTreeSet<u64> = on_disk.iter().copied().collect();
++    (
++        configured.intersection(&disk).copied().collect(),
++        disk.difference(configured).copied().collect(),
++        configured.difference(&disk).copied().collect(),
++    )
++}
++
+ // ── CLI ──────────────────────────────────────────────────────────────────────
+ 
+ #[derive(Parser, Debug)]
+@@ -468,6 +518,10 @@ struct AuditReport {
+     n_pass: u64,
+     n_fail: u64,
+     n_no_data: u64,
++    /// Dirs on disk that are not in the configured native set (cleanup list).
++    orphan_dirs: Vec<u64>,
++    /// Configured native ids with no dir (declared, never relayed).
++    not_relayed: Vec<u64>,
+ }
+ 
+ // ── Stats: median/mean/stddev/mad all sourced from `nxr_sdk::stats` ─────────
+@@ -872,6 +926,133 @@ fn failed_ticker_report(id: u64, e: &anyhow::Error) -> TickerReport {
+ 
+ // ── Per-ticker audit ─────────────────────────────────────────────────────────
+ 
++// ── Sessions (shared by OUTAGE + K4) ──────────────────────────────────────
++
++/// Observed trading sessions of one ticker, derived from its own idx tape with
++/// no calendar and no per-class table (owner rule: market hours = weekends
++/// only, per asset class, so the tape decides).
++///  * `days`: first and last record per UTC day. A market that is closed prints
++///    nothing, so a weekend/holiday has no entry and a 24/7 tape yields a full
++///    day. 439 of 439 cert failures on 2026-08-14 were an overnight close
++///    scored as a dead feed.
++///  * `breaks`: intra-day gaps whose same time-of-day span recurs as a gap on
++///    >= `BREAK_MIN_OTHER_DAYS` other weekdays in the window (FX 21-22Z
++///    rollover, index halts). Learned per ticker, never per symbol.
++struct Sessions {
++    days: std::collections::BTreeMap<NaiveDate, (i64, i64)>,
++    /// Absolute `(start_ms, end_ms)` of recurring breaks, sorted by start.
++    breaks: Vec<(i64, i64)>,
++}
++
++const BREAK_MIN_OTHER_DAYS: usize = 3;
++const MS_DAY: i64 = 86_400_000;
++
++impl Sessions {
++    /// `ts` ascending record timestamps (ms).
++    fn build(ts: &[i64], max_gap_ms: i64) -> Self {
++        use std::collections::BTreeMap;
++        let mut days: BTreeMap<NaiveDate, (i64, i64)> = BTreeMap::new();
++        for &t in ts {
++            let e = days.entry(ts_ms_to_utc_date(t)).or_insert((t, t));
++            e.0 = e.0.min(t);
++            e.1 = e.1.max(t);
++        }
++        // Intra-day gaps per date, as time-of-day spans.
++        let mut by_day: BTreeMap<NaiveDate, Vec<(i64, i64)>> = BTreeMap::new();
++        for w in ts.windows(2) {
++            let (a, b) = (w[0], w[1]);
++            let d = ts_ms_to_utc_date(a);
++            if b - a > max_gap_ms && d == ts_ms_to_utc_date(b) {
++                let base = a.div_euclid(MS_DAY) * MS_DAY;
++                by_day.entry(d).or_default().push((a - base, b - base));
++            }
++        }
++        let weekday = |d: &NaiveDate| d.weekday().number_from_monday() <= 5;
++        let mut breaks = Vec::new();
++        for (d, gaps) in &by_day {
++            let base = d.and_hms_opt(0, 0, 0).map(|x| x.and_utc().timestamp_millis());
++            let Some(base) = base else { continue };
++            for &(s, e) in gaps {
++                let len = e - s;
++                let recurs = by_day
++                    .iter()
++                    .filter(|(od, og)| {
++                        *od != d
++                            && weekday(od)
++                            && og.iter().any(|&(s2, e2)| {
++                                let ov = e.min(e2) - s.max(s2);
++                                ov > 0 && 2 * ov >= len.max(e2 - s2)
++                            })
++                    })
++                    .count();
++                if recurs >= BREAK_MIN_OTHER_DAYS {
++                    breaks.push((base + s, base + e));
++                }
++            }
++        }
++        breaks.sort_unstable();
++        Sessions { days, breaks }
++    }
++
++    /// The gap `[from, to]` is itself a learned recurring break.
++    fn is_recurring_break(&self, from: i64, to: i64) -> bool {
++        self.breaks.binary_search(&(from, to)).is_ok()
++    }
++
++    /// Milliseconds of `[from, to]` inside days that traded.
++    fn active_ms(&self, from: i64, to: i64) -> i64 {
++        self.days
++            .values()
++            .map(|(o, c)| (to.min(*c) - from.max(*o)).max(0))
++            .sum()
++    }
++
++    /// `ts` falls inside a traded day and outside a recurring break. An empty
++    /// map (no idx tape) is "unknown", read as open so nothing is excused.
++    fn is_open(&self, ts: i64) -> bool {
++        if self.days.is_empty() {
++            return true;
++        }
++        let in_day = self
++            .days
++            .get(&ts_ms_to_utc_date(ts))
++            .is_some_and(|(o, c)| ts >= *o && ts <= *c);
++        if !in_day {
++            return false;
++        }
++        let i = self.breaks.partition_point(|(s, _)| *s <= ts);
++        !(i > 0 && ts < self.breaks[i - 1].1)
++    }
++}
++
++/// K4 run tracker: consecutive in-session zero-tick bars. An out-of-session bar
++/// resets the run (a closed market is not a stall). Remembers the end of the
++/// CURRENT run so a sample prints where that run ended, not the longest's.
++#[derive(Default)]
++struct ZeroRun {
++    run: u64,
++    end_ms: i64,
++    longest: u64,
++}
++
++impl ZeroRun {
++    /// Feed one bar; returns `(run_len, run_end_ms)` of the run that just ended.
++    fn push(&mut self, open_ms: i64, zero_tick: bool, open: bool) -> Option<(u64, i64)> {
++        if zero_tick && open {
++            self.run += 1;
++            self.end_ms = open_ms;
++            self.longest = self.longest.max(self.run);
++            return None;
++        }
++        self.finish()
++    }
++    fn finish(&mut self) -> Option<(u64, i64)> {
++        let out = (self.run > 0).then_some((self.run, self.end_ms));
++        self.run = 0;
++        out
++    }
++}
++
+ fn audit_ticker(
+     data_root: &Path,
+     id: u64,
+@@ -988,33 +1169,9 @@ fn audit_ticker(
+         .iter()
+         .any(|rec| (rec.index.flags & FLAG_HEARTBEAT_SENTINEL) != 0);
+ 
+-    // Observed session envelope per UTC day: first and last record that day.
+-    // A market that is closed prints nothing, so the envelope IS the session,
+-    // derived per ticker with no calendar and no per-class table. A 24/7 tape
+-    // yields a full-day envelope and so excuses nothing; an equity yields its
+-    // real session and its overnight gap stops reading as an outage. 439 of
+-    // 439 cert failures on 2026-08-14 were this: a 3.6 h overnight close
+-    // scored identically to a dead feed.
+-    let sessions: std::collections::BTreeMap<NaiveDate, (i64, i64)> = {
+-        let mut m: std::collections::BTreeMap<NaiveDate, (i64, i64)> =
+-            std::collections::BTreeMap::new();
+-        for rec in records.iter() {
+-            let ts = rec.shard_ts_ms();
+-            let e = m.entry(ts_ms_to_utc_date(ts)).or_insert((ts, ts));
+-            e.0 = e.0.min(ts);
+-            e.1 = e.1.max(ts);
+-        }
+-        m
+-    };
+-    // Active milliseconds a span covers: overlap with the days that traded.
+-    // A day with no records contributes nothing, so weekends and holidays fall
+-    // out for free rather than needing to be enumerated.
+-    let active_ms = |from: i64, to: i64| -> i64 {
+-        sessions
+-            .values()
+-            .map(|(o, c)| (to.min(*c) - from.max(*o)).max(0))
+-            .sum()
+-    };
++    // Session map shared by the OUTAGE classifier and K4 (see `Sessions`).
++    let rec_ts: Vec<i64> = records.iter().map(|rec| rec.shard_ts_ms()).collect();
++    let sessions = Sessions::build(&rec_ts, max_gap_ms);
+ 
+     for pair in records.windows(2) {
+         let a = &pair[0];
+@@ -1036,7 +1193,11 @@ fn audit_ticker(
+         // Judge the gap on the time the market was OPEN inside it, not on wall
+         // clock. An overnight or weekend span covers no active time; a genuine
+         // stall inside a session covers all of it, so a 24/7 tape is unchanged.
+-        let dt_active = active_ms(ts1, ts2);
++        let dt_active = if sessions.is_recurring_break(ts1, ts2) {
++            0
++        } else {
++            sessions.active_ms(ts1, ts2)
++        };
+         let classification = if dt_active <= max_gap_ms {
+             r.closed_gaps += 1;
+             "closed"
+@@ -1299,18 +1460,16 @@ fn audit_ticker(
+         r.longest_flat_run = longest;
+     }
+ 
+-    // Stable/stable inference: annualized Parkinson sigma < 0.5% OR >95% zero returns.
+-    let sigma_finite = r.sigma_park_ann.is_finite();
+-    if (sigma_finite && r.sigma_park_ann < 0.005) || zero_return_frac > 0.95 {
+-        r.crypto_stable = true;
+-    }
++    // Stable = the peg resolver says both legs redeem against the SAME numeraire
++    // (identity, not volatility: USD1 has peg noise a sigma threshold misses).
++    r.crypto_stable = is_known_stable;
+ 
+     // Stuck-feed gate (idx HIGH): near-constant feed (>99% zero returns) that is
+     // NOT a known stable/pegged pair (resolved from the asset-class bucket, NOT
+     // from the volatility-inferred `crypto_stable` flag — which would let a
+     // flatline excuse itself). A genuine non-stable pair frozen at one quote is
+     // a dead/stale forwarder, not legitimately quiet.
+-    if !returns.is_empty() && zero_return_frac > 0.99 && !is_known_stable && !r.crypto_stable {
++    if !returns.is_empty() && zero_return_frac > 0.99 && !r.crypto_stable {
+         r.stuck_feed = true;
+         if r.s10_samples.len() < 10 {
+             r.s10_samples.push(format!(
+@@ -1531,7 +1690,7 @@ fn audit_ticker(
+                 // search clamped at the wall (the SOL 3.995-vs-4.0 signature) and
+                 // never converged on a target-bpd-correct k. Non-stable pairs only:
+                 // a genuinely stable pair legitimately wants a near-ceiling k.
+-                if !r.crypto_stable && !is_known_stable {
++                if !r.crypto_stable {
+                     r.renko_k_clamped_warn = true;
+                     if r.renko_samples.len() < 10 {
+                         r.renko_samples.push(format!(
+@@ -1591,8 +1750,7 @@ fn audit_ticker(
+                                                     // Per day: bar count, plus the first and last bucket seen that day.
+                                                     // The span between them IS the session, so coverage needs no calendar.
+         let mut buckets_per_day: BTreeMap<NaiveDate, (u64, i64, i64)> = BTreeMap::new();
+-        let mut zero_run: u64 = 0;
+-        let mut zero_run_end_ms: i64 = 0;
++        let mut k4 = ZeroRun::default();
+         for (date, bars) in &s10_bars_by_shard {
+             // Cross-shard seam x-check via the SHARED production primitive
+             // (`seam::check_s10_cross_shard`, close→close residual, ±1ms jitter
+@@ -1619,24 +1777,23 @@ fn audit_ticker(
+                 // K4 flat-fill run (see `s10_zero_tick_bars`). Counted per
+                 // ticker across shards: an outage that straddles UTC midnight is
+                 // one event, not two.
+-                if bar.tick_count == 0 {
++                // Judged only inside trading sessions (shared `Sessions`).
++                let bar_open = bar.open_time_ms() as i64;
++                let in_session = sessions.is_open(bar_open + S10_BUCKET_MS / 2);
++                let zero = bar.tick_count == 0;
++                if zero && in_session {
+                     r.s10_zero_tick_bars += 1;
+-                    zero_run += 1;
+-                    if zero_run > r.s10_longest_zero_run {
+-                        r.s10_longest_zero_run = zero_run;
+-                        zero_run_end_ms = bar.open_time_ms();
+-                    }
+-                } else {
+-                    if zero_run >= K4_ZERO_RUN_WARN && r.s10_zero_run_samples.len() < 10 {
++                }
++                if let Some((n, end_ms)) = k4.push(bar_open, zero, in_session) {
++                    if n >= K4_ZERO_RUN_WARN && r.s10_zero_run_samples.len() < 10 {
+                         r.s10_zero_run_samples.push(format!(
+                             "[{}] K4 {} consecutive zero-tick bars ({} s frozen price) ending ts={}",
+                             date,
+-                            zero_run,
+-                            zero_run * (S10_BUCKET_MS as u64) / 1000,
+-                            zero_run_end_ms
++                            n,
++                            n * (S10_BUCKET_MS as u64) / 1000,
++                            end_ms
+                         ));
+                     }
+-                    zero_run = 0;
+                 }
+                 let o = bar.open;
+                 let h = bar.high;
+@@ -1728,14 +1885,17 @@ fn audit_ticker(
+ 
+         // A run still open at the end of the window is the WORST case — it means
+         // the price is frozen right now — so flush it rather than dropping it.
+-        if zero_run >= K4_ZERO_RUN_WARN && r.s10_zero_run_samples.len() < 10 {
+-            r.s10_zero_run_samples.push(format!(
+-                "K4 {} consecutive zero-tick bars ({} s frozen price) ending ts={} (RUN OPEN AT WINDOW END)",
+-                zero_run,
+-                zero_run * (S10_BUCKET_MS as u64) / 1000,
+-                zero_run_end_ms
+-            ));
++        if let Some((n, end_ms)) = k4.finish() {
++            if n >= K4_ZERO_RUN_WARN && r.s10_zero_run_samples.len() < 10 {
++                r.s10_zero_run_samples.push(format!(
++                    "K4 {} consecutive zero-tick bars ({} s frozen price) ending ts={} (RUN OPEN AT WINDOW END)",
++                    n,
++                    n * (S10_BUCKET_MS as u64) / 1000,
++                    end_ms
++                ));
++            }
+         }
++        r.s10_longest_zero_run = k4.longest;
+ 
+         // K3 coverage, measured against the ticker's OWN session norm rather
+         // than a 24/7 day. A fixed `MS_PER_DAY / bucket` denominator asserts
+@@ -2221,6 +2381,11 @@ fn print_human(report: &AuditReport) {
+         " PASS={}  FAIL={}  NO_DATA={}",
+         report.n_pass, report.n_fail, report.n_no_data
+     );
++    println!(
++        " orphan_dir={}  not_relayed={}  (no verdict)",
++        report.orphan_dirs.len(),
++        report.not_relayed.len()
++    );
+     println!("══════════════════════════════════════════════════════════════════════");
+ }
+ 
+@@ -2254,7 +2419,16 @@ fn main() -> Result<()> {
+     let win_end = today;
+     let win_start = today - Duration::days(cli.window_days.max(0));
+ 
+-    // Resolve ticker set.
++    // Per-ticker calibration target + stable-pair identity, resolved exactly the
++    // way the calibrator + live producer do (config.yml per-pair/per-class). The
++    // flat `--target-bpd` is only a fallback when config.yml can't be loaded.
++    let target_resolver = TargetResolver::load();
++
++    // Resolve ticker set. Default = the CONFIGURED native set; disk-only dirs
++    // are `orphan_dir`, configured ids without a dir are `not_relayed`; neither
++    // gets a verdict. Config unloadable -> disk discovery (old behaviour).
++    let mut orphan_dirs: Vec<u64> = Vec::new();
++    let mut not_relayed: Vec<u64> = Vec::new();
+     let tickers: Vec<u64> = match &cli.tickers {
+         Some(s) => s
+             .split(',')
+@@ -2262,14 +2436,20 @@ fn main() -> Result<()> {
+             .filter(|x| !x.is_empty())
+             .filter_map(|x| x.parse::<u64>().ok())
+             .collect(),
+-        None => discover_tickers(&cli.common.data_root),
++        None => {
++            let on_disk = discover_tickers(&cli.common.data_root);
++            match &target_resolver.native_ids {
++                Some(cfg) => {
++                    let (audit, orphan, missing) = plan_enumeration(cfg, &on_disk);
++                    orphan_dirs = orphan;
++                    not_relayed = missing;
++                    audit
++                }
++                None => on_disk,
++            }
++        }
+     };
+ 
+-    // Per-ticker calibration target + stable-pair identity, resolved exactly the
+-    // way the calibrator + live producer do (config.yml per-pair/per-class). The
+-    // flat `--target-bpd` is only a fallback when config.yml can't be loaded.
+-    let target_resolver = TargetResolver::load();
+-
+     // FIX #6: the calibrator's renko-k envelope (`mult_bounds = [K_FLOOR, ceiling]`)
+     // when config.yml is loadable, so the absolute-k plausibility gate compares
+     // against the SAME band the calibrator searched. `None` → audit_ticker uses
+@@ -2337,6 +2517,8 @@ fn main() -> Result<()> {
+         n_pass,
+         n_fail,
+         n_no_data,
++        orphan_dirs,
++        not_relayed,
+     };
+ 
+     if cli.json {
+@@ -2358,6 +2540,105 @@ fn main() -> Result<()> {
+ mod tests {
+     use super::*;
+ 
++    // ── Sessions / K4 / stable / enumeration (synthetic, no disk) ────────────
++
++    fn monday() -> NaiveDate {
++        let d = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
++        d - Duration::days(d.weekday().num_days_from_monday() as i64)
++    }
++    fn day_ms(d: NaiveDate, hh: i64, mm: i64) -> i64 {
++        d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis() + (hh * 60 + mm) * 60_000
++    }
++    /// Records every minute Mon..Fri in `[from_h, to_h)` except `skip` spans per day.
++    fn week_tape(skip: &dyn Fn(usize, i64) -> bool) -> Vec<i64> {
++        let mut v = Vec::new();
++        for i in 0..5usize {
++            let d = monday() + Duration::days(i as i64);
++            for m in 0..(24 * 60) {
++                if !skip(i, m) {
++                    v.push(day_ms(d, 0, 0) + m * 60_000);
++                }
++            }
++        }
++        v
++    }
++
++    #[test]
++    fn k4_weekend_is_out_of_session() {
++        // Fri tape ends 21:00; Sat/Sun empty; Mon first.
++        let ts = week_tape(&|i, m| i == 4 && m >= 21 * 60);
++        let s = Sessions::build(&ts, 120_000);
++        let fri = monday() + Duration::days(4);
++        let sat = monday() + Duration::days(5);
++        assert!(s.is_open(day_ms(fri, 20, 0)));
++        assert!(!s.is_open(day_ms(fri, 22, 0)), "after Fri last record");
++        assert!(!s.is_open(day_ms(sat, 12, 0)), "Saturday has no session");
++    }
++
++    #[test]
++    fn recurring_daily_break_is_closed_but_one_off_gap_is_not() {
++        // 21:00-22:00 gap every weekday; plus a one-off 10:00-10:30 hole on Wed.
++        let ts = week_tape(&|i, m| {
++            (21 * 60..22 * 60).contains(&m) || (i == 2 && (10 * 60..10 * 60 + 30).contains(&m))
++        });
++        let s = Sessions::build(&ts, 120_000);
++        let tue = monday() + Duration::days(1);
++        let wed = monday() + Duration::days(2);
++        // Gap endpoints are the last record before and the first after.
++        assert!(s.is_recurring_break(day_ms(tue, 20, 59), day_ms(tue, 22, 0)));
++        assert!(!s.is_recurring_break(day_ms(wed, 9, 59), day_ms(wed, 10, 30)));
++        assert!(!s.is_open(day_ms(tue, 21, 30)), "inside the break");
++        assert!(s.is_open(day_ms(wed, 10, 15)), "one-off hole stays active");
++    }
++
++    #[test]
++    fn break_needs_three_other_weekdays() {
++        // Only Mon + Tue + Wed share the gap: each has 2 others -> not recurring.
++        let ts = week_tape(&|i, m| i < 3 && (21 * 60..22 * 60).contains(&m));
++        let s = Sessions::build(&ts, 120_000);
++        assert!(s.breaks.is_empty());
++    }
++
++    #[test]
++    fn k4_run_resets_out_of_session_and_samples_current_run_end() {
++        let mut k = ZeroRun::default();
++        let b = S10_BUCKET_MS;
++        for i in 0..5 {
++            assert!(k.push(i * b, true, true).is_none());
++        }
++        // Out-of-session zero bar ends the run (closed market is not a stall).
++        assert_eq!(k.push(5 * b, true, false), Some((5, 4 * b)));
++        // A later, shorter run reports ITS OWN end, not the longest's.
++        k.push(100 * b, true, true);
++        k.push(101 * b, true, true);
++        assert_eq!(k.push(102 * b, false, true), Some((2, 101 * b)));
++        assert_eq!(k.longest, 5);
++        k.push(200 * b, true, true);
++        assert_eq!(k.finish(), Some((1, 200 * b)));
++    }
++
++    #[test]
++    fn stable_comes_from_peg_identity_not_volatility() {
++        let pegged: Vec<String> = ["USDT", "USDC", "USD1"].iter().map(|s| s.to_string()).collect();
++        let usd = vec!["USD".to_string()];
++        let id = |s: &str| nxr_sdk::try_resolve_ticker_id(s).expect(s);
++        assert!(same_numeraire(id("USD1/USDT"), &pegged, &usd));
++        assert!(same_numeraire(id("USDT/USD"), &pegged, &usd));
++        assert!(!same_numeraire(id("BTC/USDT"), &pegged, &usd));
++        assert!(!same_numeraire(id("EUR/USD"), &pegged, &usd));
++        // Empty config lists -> nothing is stable.
++        assert!(!same_numeraire(id("USDT/USD"), &[], &[]));
++    }
++
++    #[test]
++    fn enumeration_splits_audit_orphan_and_not_relayed() {
++        let cfg: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
++        let (audit, orphan, missing) = plan_enumeration(&cfg, &[2, 3, 9]);
++        assert_eq!(audit, vec![2, 3]);
++        assert_eq!(orphan, vec![9]);
++        assert_eq!(missing, vec![1]);
++    }
++
+     /// `eval_invariant` with HEALTHY depth (vbid/vask both non-zero) and reject
+     /// (rejected=0) defaults, so tests targeting the freshness/price chain don't
+     /// have to spell out the new args. Depth/reject tests call `eval_invariant`
+-- 
+2.50.1 (Apple Git-155)
+
+
+From ef25aa711edfa405dc952054dad900b58cb70031 Mon Sep 17 00:00:00 2001
+From: Paul de Renty <paul@nxrates.com>
+Date: Mon, 23 Nov 2026 02:51:48 +0700
+Subject: [PATCH 3/3] fix(deps): zip 9 entry names are fallible
+
+---
+ src/sources/common.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/sources/common.rs b/src/sources/common.rs
+index 96701be..47038ef 100644
+--- a/src/sources/common.rs
++++ b/src/sources/common.rs
+@@ -774,7 +774,7 @@ where
+                             continue;
+                         }
+                     };
+-                    if !file.name().ends_with(".csv") {
++                    if !file.name().is_ok_and(|n| n.ends_with(".csv")) {
+                         continue;
+                     }
+                     stream_csv_in_chunks(
+-- 
+2.50.1 (Apple Git-155)
+
