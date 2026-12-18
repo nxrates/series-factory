@@ -336,6 +336,7 @@ struct Leg {
 struct Quote(Vec<(u64, f64)>);
 
 impl Quote {
+    #[cfg(test)]
     fn new(bars: Vec<(u64, f64)>, start: u64, end: u64) -> Result<Self> { Self::new_band(bars, start, end, 0.98, 1.02) }
     fn new_band(bars: Vec<(u64, f64)>, start: u64, end: u64, lo: f64, hi: f64) -> Result<Self> {
         let first = bars.first().ok_or_else(|| anyhow!("no USDC-USD bars"))?;
@@ -1880,7 +1881,7 @@ mod tests {
     #[test]
     fn v3_swap_parses_like_v4() {
         let sqrt = (Q96 * 2.0f64.sqrt()) as u128;
-        let (sq, li, ti) = parse_v3_swap(&hex::decode(v4_data(sqrt, 123, 7)).unwrap()).unwrap();
+        let (sq, li, ti) = parse_v3_swap(&hex::decode(v4_data(sqrt, 123, 7).trim_start_matches("0x")).unwrap()).unwrap();
         assert_eq!((sq, li, ti), (sqrt, 123, 7));
         // 8-decimal base (cbBTC) vs 6-decimal USDC: price scales by 10^(d1-d0).
         let mut c = pcfg(true); c.d_base = 8; c.d_quote = 6;
