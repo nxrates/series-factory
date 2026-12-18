@@ -96,6 +96,14 @@ name = "onchain-backfill"
 path = "src/bin/onchain_backfill.rs"
 
 [[bin]]
+name = "merge-idx-gapfill"
+path = "src/bin/merge_idx_gapfill.rs"
+
+[[bin]]
+name = "continuity-check"
+path = "src/bin/continuity_check.rs"
+
+[[bin]]
 name = "fetch-pyth-history"
 path = "src/bin/fetch_pyth_history.rs"
 

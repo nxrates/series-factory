@@ -1,10 +1,10 @@
-//! Offline backfill of `.idx` for on-chain-only assets (MUSD, SYRUPUSDC, USDAT) from HyperSync
+//! Offline backfill of `.idx` for on-chain-only assets from HyperSync
 //! pool logs, using the live poller's math (`nxr_onchain::{pool, composite}`, params from
 //! `config.yml onchain:`), never a copy of it.
 //!
 //! ```text
 //! HYPERSYNC_API_KEY=... onchain-backfill --config config.yml --asset USDAT \
-//!     --from 2026-10-01 --to 2026-10-31 --out-root /staging/root [--force]
+//!     --from 2026-10-01 --to 2026-10-31 --out-root /staging/root [--force] [--dry-run] [--quote-base comma,list]
 //! ```
 //! Writes `<out-root>/indexes/<id of ASSET/USD>/<YYYY-MM-DD>.idx` + `manifest.json` and a sidecar
 //! `<out-root>/onchain-backfill.<ASSET>.json`. `--to` must be before today (UTC). `--out-root` has no
@@ -67,8 +67,21 @@ const MIN_CURVE_RAW: u128 = 1_000_000;
 const MAX_QUOTE_GAP_MS: u64 = 300_000;
 /// Static sanity band for rate-anchored assets without a peg (SYRUPUSDC, USDC per token).
 const RATE_SANITY: (f64, f64) = (1.0, 1.3);
-const ASSETS: [&str; 3] = ["MUSD", "SYRUPUSDC", "USDAT"];
+const ASSETS: [&str; 13] = [
+    "GHO", "AUSD", "CBBTC", "CRVUSD", "USDTB", "WEETH", "FRXUSD", "WSTETH", "OUSD", "SYRUPUSDC", "MUSD",
+    "USDAT", "DOLA",
+];
 const V4_SWAP: &str = "Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)";
+/// Uniswap/Slipstream/PancakeSwap V3 `Swap(address,int256,int256,uint160,uint128,int24)`.
+const V3_SWAP: &str = "Swap(address,int256,int256,uint160,uint128,int24)";
+/// `weights.pool_volume_chains` in config.yml: name -> (hypersync_id, pool_manager).
+/// Read from config at runtime; this table is only the fallback when a chain row lacks the fields.
+const HS_CHAINS: [(&str, u64, &str); 4] = [
+    ("ethereum", 1, "0x000000000004444c5dc75cb358380d2e3de08a90"),
+    ("base", 8453, "0x498581ff718922c3f8e6a244956af099b2652b2b"),
+    ("monad", 143, "0x188d586ddcf52439676ca21a244753fa19f9ea8e"),
+    ("arbitrum", 42161, "0x360e68faccca8ca495c1b759fd9eee466db9fb32"),
+];
 const CURVE_XCH: &str = "TokenExchange(address,int128,uint256,int128,uint256)";
 const CURVE_COINS: &str = "0xc6610657";
 const DECIMALS_CALL: &str = "0x313ce567";
@@ -103,6 +116,12 @@ struct Args {
     /// Accept a leg dropped by the hold cap for over 25% of the range.
     #[arg(long)]
     allow_sparse: bool,
+    /// Count rows to be written per day and write nothing (no shards, sidecar or manifest).
+    #[arg(long)]
+    dry_run: bool,
+    /// Restrict to pools quoted in one of these bases (e.g. USDC,ETH). Default: all configured quotes.
+    #[arg(long, value_delimiter = ',')]
+    quote_base: Vec<String>,
     /// Drop a leg from the composite once its last swap is older than this.
     #[arg(long, default_value_t = 6)]
     hold_cap_hours: u64,
@@ -175,27 +194,43 @@ struct PoolCfg {
     base_idx: i128,
     /// Curve: largest input (raw) whose fill price is used.
     max_sold_raw: u128,
+    /// Token decimals (resolved on-chain; zero/none = 6 legacy path). Powers price/depth scaling.
+    d_base: u8,
+    d_quote: u8,
+    /// Pool quote symbol (USDC/ETH/USDT/USDS...), for the bridge in run_grid.
+    quote_sym: String,
+    /// Pool locator for the sidecar/leg id (address or pool_id).
+    locator: String,
 }
 
 /// (price, depth) of base in quote after a v4 swap: the live `sample` math, constant-L depth.
 fn v4_state(p: &PoolCfg, sqrt: u128, liq: u128, tick: i32) -> Option<(f64, f64)> {
-    let px = v3_price_sqrtpx96(sqrt, DEC, DEC, p.base_is_t0)?;
+    let (d0, d1) = if p.base_is_t0 { (p.d_base, p.d_quote) } else { (p.d_quote, p.d_base) };
+    let px = v3_price_sqrtpx96(sqrt, d0, d1, p.base_is_t0)?;
     let depth = cl_band_depth(sqrt as f64 / Q96, tick, liq, &[], p.band, p.base_is_t0)?;
-    let depth = depth / 10f64.powi(DEC as i32);
+    let depth = depth / 10f64.powi(p.d_quote as i32);
     depth.is_finite().then_some((px, depth))
+}
+
+/// V3 Swap data: (amount0, amount1, sqrtPriceX96, liquidity, tick, fee) -> same shape as V4.
+fn parse_v3_swap(d: &[u8]) -> Option<(u128, u128, i32)> {
+    parse_v4_swap(d)
 }
 
 fn curve_state(
     p: &PoolCfg,
     (sid, sold, bid, bought): (i128, u128, i128, u128),
 ) -> Option<(f64, f64)> {
-    if sold.min(bought) < MIN_CURVE_RAW || sold > p.max_sold_raw {
+    let dust = if p.d_base == DEC && p.d_quote == DEC { MIN_CURVE_RAW } else { 0 };
+    if sold.min(bought) < dust || sold > p.max_sold_raw {
         return None;
     }
+    // Raw amounts -> human amounts via token decimals (base_idx coin is the base token).
+    let (db, dq) = (p.d_base as i32, p.d_quote as i32);
     let px = if sid == p.base_idx {
-        bought as f64 / sold as f64 / (1.0 - p.fee)
+        (bought as f64 / 10f64.powi(dq)) / (sold as f64 / 10f64.powi(db)) / (1.0 - p.fee)
     } else if bid == p.base_idx {
-        sold as f64 / bought as f64 * (1.0 - p.fee)
+        (sold as f64 / 10f64.powi(dq)) / (bought as f64 / 10f64.powi(db)) * (1.0 - p.fee)
     } else {
         return None;
     };
@@ -284,13 +319,17 @@ struct Params {
     /// Static USDC-per-token band when there is no peg.
     sanity: Option<(f64, f64)>,
     hold_cap_ms: u64,
+    /// Quote symbol (upper) -> USD price series. Legs whose quote has no bridge are dropped in the grid.
+    bridges: std::collections::BTreeMap<String, Quote>,
 }
 
 struct Leg {
     id: String,
     v4: bool,
     hooked: bool,
-    /// (ts_ms, price, depth), ts-ascending.
+    /// Pool quote symbol; the grid bridges it to USD via `Quote` series (USDC direct, ETH via ETH-USD, USDT/USDS ~1 via their USD series when fetched, else skipped leg).
+    quote_sym: String,
+    /// (ts_ms, price, depth), ts-ascending. Price is base in `quote_sym`; depth is in `quote_sym` units.
     ev: Vec<(u64, f64, f64)>,
 }
 
@@ -298,14 +337,14 @@ struct Leg {
 struct Quote(Vec<(u64, f64)>);
 
 impl Quote {
-    /// Bars must cover `[start, end)` with no gap over 5 min and sit in 0.98..1.02.
-    fn new(bars: Vec<(u64, f64)>, start: u64, end: u64) -> Result<Self> {
+    fn new(bars: Vec<(u64, f64)>, start: u64, end: u64) -> Result<Self> { Self::new_band(bars, start, end, 0.98, 1.02) }
+    fn new_band(bars: Vec<(u64, f64)>, start: u64, end: u64, lo: f64, hi: f64) -> Result<Self> {
         let first = bars.first().ok_or_else(|| anyhow!("no USDC-USD bars"))?;
         if first.0 > start {
             bail!("USDC-USD bars start after the grid start");
         }
-        if bars.iter().any(|b| !(0.98..=1.02).contains(&b.1)) {
-            bail!("USDC-USD bar outside 0.98..1.02");
+        if bars.iter().any(|b| !(lo..=hi).contains(&b.1)) {
+            bail!("bridge bar outside {lo}..{hi}");
         }
         if bars.windows(2).any(|w| w[1].0 - w[0].0 > MAX_QUOTE_GAP_MS) {
             bail!("USDC-USD bar gap over 5 min");
@@ -367,10 +406,13 @@ fn run_grid(
                 dropped[i] += u64::from(t >= from_ms);
                 continue;
             }
+            // Bridge leg price/depth from its pool quote to USD: price * quote_usd.
+            let qpx = p.bridges.get(&l.quote_sym).map(|b| b.at(t)).unwrap_or(f64::NAN);
+            if !qpx.is_finite() || qpx <= 0.0 { continue; }
             samples[i].push(Sample {
                 ts_ms: t,
-                price,
-                depth_usd,
+                price: price * qpx,
+                depth_usd: depth_usd * qpx,
             });
             let lo = samples[i].partition_point(|s| s.ts_ms + p.twap_ms + p.max_age_ms < t);
             if let Some((px, d)) = twap(&samples[i][lo..], t.saturating_sub(p.twap_ms), t) {
@@ -379,7 +421,7 @@ fn run_grid(
                     twap: px,
                     depth_usd: d,
                     age_ms: 0,
-                    quote_px: q.at(t),
+                    quote_px: 1.0,
                 });
             }
         }
@@ -390,8 +432,8 @@ fn run_grid(
                     legs.iter()
                         .any(|l| l.id == *id && (!l.v4 || (p.min_legs == 1 && !l.hooked)))
                 });
-            // The live band test is on the pool-quote mid (USDC), before the USD bridge.
-            let usdc = c.mid / q.at(t);
+            // c.mid is USD (legs bridged above). Peg/anchor bands are ~1 in USD for stables; fine for the manifest assets.
+            let usdc = c.mid;
             let band = match (p.peg, p.sanity) {
                 (Some((a, bps)), _) => ((usdc / a - 1.0) * 1e4).abs() <= bps as f64,
                 (None, Some((lo, hi))) => (lo..=hi).contains(&usdc),
@@ -818,7 +860,7 @@ fn paginate<T>(
     Ok(out)
 }
 
-fn fetch_quote(url: &str, from_ms: u64, to_ms: u64, start: u64) -> Result<Quote> {
+fn fetch_quote_pair(url: &str, pair: &str, from_ms: u64, to_ms: u64, start: u64, lo: f64, hi: f64) -> Result<Quote> {
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(std::time::Duration::from_secs(60))
@@ -826,11 +868,10 @@ fn fetch_quote(url: &str, from_ms: u64, to_ms: u64, start: u64) -> Result<Quote>
     let mut bars: Vec<(u64, f64)> = vec![];
     let mut s = from_ms;
     while s < to_ms {
-        // the API caps a reply at 10_000 rows: 5 d of 1 m bars = 7_200
         let e = (s + 5 * MS_PER_DAY as u64).min(to_ms);
         let body = agent
             .get(&format!(
-                "{}/v1/ohlc/USDC-USD?tf=60&from={s}&to={e}",
+                "{}/v1/ohlc/{pair}?tf=60&from={s}&to={e}",
                 url.trim_end_matches('/')
             ))
             .set("Accept", "application/json")
@@ -852,9 +893,12 @@ fn fetch_quote(url: &str, from_ms: u64, to_ms: u64, start: u64) -> Result<Quote>
     }
     bars.sort_by_key(|b| b.0);
     bars.dedup_by_key(|b| b.0);
-    Quote::new(bars, start, to_ms)
+    Quote::new_band(bars, start, to_ms, lo, hi)
 }
 
+fn fetch_quote(url: &str, from_ms: u64, to_ms: u64, start: u64) -> Result<Quote> {
+    fetch_quote_pair(url, "USDC-USD", from_ms, to_ms, start, 0.98, 1.02)
+}
 /// First `need` equal 32-byte answers (`0x` + 64 hex), else None.
 fn agree(answers: &[String], need: usize) -> Option<String> {
     let ok: Vec<&String> = answers.iter().filter(|a| a.len() == 66).collect();
@@ -914,12 +958,16 @@ fn curve_base_idx(rpcs: &[RpcRow], pool: &str, base_token: &str) -> Result<i128>
     bail!("could not resolve Curve base coin index for {pool}; pass --curve-base-idx")
 }
 
-fn assert_decimals_6(rpcs: &[RpcRow], token: &str) -> Result<()> {
+fn resolve_decimals(rpcs: &[RpcRow], token: &str) -> Result<u8> {
+    // Native (zero address) = 18 by definition (live poll.rs).
+    if token.trim_start_matches("0x").bytes().all(|b| b == b'0') { return Ok(18); }
     let r = eth_call(rpcs, token, DECIMALS_CALL)?;
-    if u64::from_str_radix(r.trim_start_matches("0x"), 16).ok() != Some(DEC as u64) {
-        bail!("token {token} decimals != {DEC}: the backfill math assumes 6");
-    }
-    Ok(())
+    let v = u64::from_str_radix(r.trim_start_matches("0x"), 16).ok()
+        .ok_or_else(|| anyhow!("bad decimals answer for {token}"))?;
+    u8::try_from(v).ok().filter(|v| *v <= 18).ok_or_else(|| anyhow!("decimals {v} out of range for {token}"))
+}
+fn assert_decimals_6(rpcs: &[RpcRow], token: &str) -> Result<()> {
+    match resolve_decimals(rpcs, token)? { DEC => Ok(()), v => bail!("token {token} decimals {v} != {DEC}") }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -939,7 +987,7 @@ fn to_events(cfg: &PoolCfg, logs: &[(Log, u64)]) -> (Vec<(u64, f64, f64)>, Count
     };
     let mut ev = vec![];
     for (l, ts) in logs {
-        let st = if cfg.kind == PoolKind::V4 {
+        let st = if matches!(cfg.kind, PoolKind::V4 | PoolKind::V3) {
             match parse_v4_swap(&l.data).and_then(|(sq, li, ti)| v4_state(cfg, sq, li, ti)) {
                 Some(s) => Some(s),
                 None => {
@@ -993,19 +1041,12 @@ fn check_sparse(ids: &[String], st: &GridStats, allow: bool) -> Result<()> {
 }
 
 fn pool_manager(chain: &str) -> Result<&'static str> {
-    Ok(match chain {
-        "ethereum" => "0x000000000004444c5dc75cb358380d2e3de08a90",
-        "monad" => "0x188d586ddcf52439676ca21a244753fa19f9ea8e",
-        c => bail!("no v4 PoolManager known for chain {c}"),
-    })
+    HS_CHAINS.iter().find(|(n, _, _)| *n == chain).map(|(_, _, m)| *m)
+        .ok_or_else(|| anyhow!("no v4 PoolManager for chain {chain} (add weights.pool_volume_chains row)"))
 }
-
 fn chain_id(chain: &str) -> Result<u64> {
-    Ok(match chain {
-        "ethereum" => 1,
-        "monad" => 143,
-        c => bail!("no HyperSync chain id for {c}"),
-    })
+    HS_CHAINS.iter().find(|(n, _, _)| *n == chain).map(|(_, i, _)| *i)
+        .ok_or_else(|| anyhow!("no HyperSync chain id for {chain}"))
 }
 
 fn main() -> Result<()> {
@@ -1018,15 +1059,32 @@ fn main() -> Result<()> {
         bail!("--asset must be one of {ASSETS:?}");
     }
     let sec = load_section(&a.config)?;
+    let skipped_via: Vec<String> = sec.pools.iter()
+        .filter(|p| p.asset.eq_ignore_ascii_case(&asset) && p.via.is_some())
+        .map(|p| format!("{}:{}:{}", p.chain, p.dex, p.locator().unwrap_or(""))).collect();
+    let qb: Vec<String> = a.quote_base.iter().map(|x| x.to_ascii_uppercase()).collect();
     let descs: Vec<&PoolDesc> = sec
         .pools
         .iter()
         .filter(|p| {
-            p.asset.eq_ignore_ascii_case(&asset) && matches!(p.kind, PoolKind::V4 | PoolKind::Curve)
+            p.asset.eq_ignore_ascii_case(&asset)
+                && matches!(p.kind, PoolKind::V3 | PoolKind::V4 | PoolKind::Curve)
+                && !p.kind.is_svm()
+                && p.via.is_none()
+                && (qb.is_empty() || qb.iter().any(|b| b.eq_ignore_ascii_case(&p.quote)))
         })
         .collect();
     if descs.is_empty() {
-        bail!("no v4/curve pools for {asset} in {}", a.config.display());
+        bail!("no v3/v4/curve pools for {asset} in {}", a.config.display());
+    }
+    let mut skipped_legs: Vec<String> = skipped_via.clone();
+    for p in &sec.pools {
+        if !p.asset.eq_ignore_ascii_case(&asset) { continue; }
+        if p.kind.is_svm() { skipped_legs.push(format!("{}:{}:{} (solana: HyperSync EVM only)", p.chain, p.dex, p.locator().unwrap_or(""))); }
+        else if matches!(p.kind, PoolKind::Fluid | PoolKind::Balancer | PoolKind::Ekubo | PoolKind::V2) {}
+        if matches!(p.kind, PoolKind::Fluid | PoolKind::Balancer | PoolKind::Ekubo | PoolKind::V2) {
+            skipped_legs.push(format!("{}:{}:{} ({:?}: no HyperSync log math yet)", p.chain, p.dex, p.locator().unwrap_or(""), p.kind));
+        }
     }
     let ticker = format!("{asset}/USD");
     let ticker_id = resolve_ticker_id(&ticker);
@@ -1036,7 +1094,7 @@ fn main() -> Result<()> {
     let q = sec.quality.get(&asset);
     let rate_excluded = q.is_some_and(|q| q.rate.is_some());
     let peg = q.and_then(|q| q.peg.map(|p| (p, q.band_bps)));
-    let params = Params {
+    let mut params = Params {
         twap_ms: sec.twap_secs * 1000,
         max_age_ms: sec.max_age_ms,
         max_dev_bps: sec.max_dev_bps,
@@ -1049,37 +1107,25 @@ fn main() -> Result<()> {
             .hold_cap_hours
             .checked_mul(3_600_000)
             .ok_or_else(|| anyhow!("--hold-cap-hours too large"))?,
+        bridges: std::collections::BTreeMap::new(),
     };
     if rate_excluded {
         eprintln!("warning: {asset}: vault-rate leg excluded (no free archive RPC); pool composite only, static band {RATE_SANITY:?} instead of a rate anchor");
     }
-    // Config sanity: USDC-quoted pools with both tokens named, 6 decimals on-chain.
-    let mut checked = std::collections::HashSet::new();
+    // Config sanity: both tokens named; decimals resolved on-chain (any 0..=18).
+    let mut dec_cache: std::collections::HashMap<(String, String), u8> = std::collections::HashMap::new();
     for d in &descs {
         let (Some(bt), Some(qt)) = (d.base_token.as_deref(), d.quote_token.as_deref()) else {
-            bail!(
-                "pool {} lacks base_token/quote_token",
-                d.locator().unwrap_or("")
-            );
+            bail!("pool {} lacks base_token/quote_token", d.locator().unwrap_or(""));
         };
-        if !d.quote.eq_ignore_ascii_case("USDC") {
-            bail!(
-                "pool {} quote is {}, not USDC",
-                d.locator().unwrap_or(""),
-                d.quote
-            );
-        }
-        let rpcs = &sec
-            .chains
-            .get(&d.chain)
-            .ok_or_else(|| anyhow!("no chain {}", d.chain))?
-            .rpcs;
+        let rpcs = &sec.chains.get(&d.chain)
+            .ok_or_else(|| anyhow!("no chain {}", d.chain))?.rpcs;
         for t in [bt, qt] {
-            if checked.insert((d.chain.clone(), t.to_lowercase())) {
-                assert_decimals_6(rpcs, t)?;
-            }
+            let k = (d.chain.clone(), t.to_lowercase());
+            if !dec_cache.contains_key(&k) { dec_cache.insert(k, resolve_decimals(rpcs, t)?); }
         }
     }
+    let dec_of = |chain: &str, tok: &str| *dec_cache.get(&(chain.to_string(), tok.to_lowercase())).unwrap_or(&DEC);
     let (from_ms, end_ms) = (
         day_start_ms(a.from) as u64,
         (day_start_ms(a.to) + MS_PER_DAY) as u64,
@@ -1127,9 +1173,17 @@ fn main() -> Result<()> {
             floor,
             fee: d.fee_bps as f64 / 1e4,
             base_idx: 0,
-            max_sold_raw: (0.01 * 4.0 * floor * 10f64.powi(DEC as i32)) as u128,
+            max_sold_raw: (0.01 * 4.0 * floor * 10f64.powi(dec_of(&d.chain, bt) as i32)) as u128,
+            d_base: dec_of(&d.chain, bt),
+            d_quote: dec_of(&d.chain, qt),
+            quote_sym: d.quote.to_ascii_uppercase(),
+            locator: d.locator().unwrap_or("").to_string(),
         };
-        let logs = if d.kind == PoolKind::V4 {
+        let logs = if d.kind == PoolKind::V3 {
+            let addr = d.address.as_deref()
+                .ok_or_else(|| anyhow!("v3 pool without address"))?.to_lowercase();
+            hs.logs(cid, b0, b1, Some(&addr), &topic0(V3_SWAP), None)?
+        } else if d.kind == PoolKind::V4 {
             let id = d
                 .pool_id
                 .as_deref()
@@ -1167,18 +1221,53 @@ fn main() -> Result<()> {
             id: cfg.id,
             v4: cfg.kind == PoolKind::V4,
             hooked: cfg.hooked,
+            quote_sym: cfg.quote_sym.clone(),
             ev,
         });
     }
     let grid_start = from_ms.saturating_sub(params.warmup_ms + params.twap_ms) / 1000 * 1000;
-    let quote = fetch_quote(
-        &a.quote_ohlc_url,
-        grid_start.saturating_sub(120_000),
-        end_ms,
-        grid_start,
-    )?;
-    let (recs, stats) = run_grid(&legs, &quote, &params, ticker_id, from_ms, end_ms);
+    // Bridges: USDC-USD always; ETH-USD for ETH-quoted legs; USDT-USD/USDS-USD par series for USDT/USDS legs (wide sane band, else leg skipped in grid).
+    let mut bridges: std::collections::BTreeMap<String, Quote> = std::collections::BTreeMap::new();
+    bridges.insert("USDC".into(), fetch_quote(&a.quote_ohlc_url, grid_start.saturating_sub(120_000), end_ms, grid_start)?);
+    let need_eth = legs.iter().any(|l| l.quote_sym == "ETH");
+    if need_eth {
+        bridges.insert("ETH".into(), fetch_quote_pair(&a.quote_ohlc_url, "ETH-USD", grid_start.saturating_sub(120_000), end_ms, grid_start, 100.0, 20000.0)?);
+    }
+    for sym in ["USDT", "USDS"] {
+        if legs.iter().any(|l| l.quote_sym == sym) {
+            match fetch_quote_pair(&a.quote_ohlc_url, &format!("{sym}-USD"), grid_start.saturating_sub(120_000), end_ms, grid_start, 0.9, 1.1) {
+                Ok(q) => { bridges.insert(sym.into(), q); }
+                Err(e) => eprintln!("warning: {sym}-USD bridge unavailable ({e:#}); {sym}-quoted legs excluded"),
+            }
+        }
+    }
+    params.bridges = bridges;
+    let quote = params.bridges.get("USDC").unwrap();
+    let (recs, stats) = run_grid(&legs, quote, &params, ticker_id, from_ms, end_ms);
     check_sparse(&used, &stats, a.allow_sparse)?;
+    // Per-day row counts (dry-run report + sidecar).
+    let mut per_day: Vec<Value> = vec![];
+    {
+        let mut d = a.from;
+        while d <= a.to {
+            let (lo, hi) = (day_start_ms(d) as u64, (day_start_ms(d) + MS_PER_DAY) as u64);
+            let n = recs.iter().filter(|r| r.0 >= lo && r.0 < hi).count();
+            per_day.push(json!({"date": d.to_string(), "rows": n}));
+            d = d.succ_opt().ok_or_else(|| anyhow!("date overflow"))?;
+        }
+    }
+    if a.dry_run {
+        println!("{}", serde_json::to_string_pretty(&json!({
+            "asset": asset, "ticker": ticker, "ticker_id": ticker_id, "dry_run": true,
+            "range": {"from": a.from.to_string(), "to": a.to.to_string()},
+            "legs_used": used,
+            "legs_skipped_no_hypersync_math": skipped_legs,
+            "rows_per_day": per_day, "legs_skipped": skipped_legs,
+            "total_rows": recs.len(), "rows_per_day": per_day,
+            "leg_events": all_counts,
+        }))?);
+        return Ok(());
+    }
     let cfg_sha = series_factory::sharding::sha256_file(&a.config)?;
     let (written, _skipped) = write_days(
         &a.out_root,
@@ -1195,6 +1284,8 @@ fn main() -> Result<()> {
             "asset": asset, "ticker": ticker, "ticker_id": ticker_id,
             "range": {"from": a.from.to_string(), "to": a.to.to_string()},
             "legs_used": used,
+            "legs_skipped_no_hypersync_math": skipped_legs,
+            "rows_per_day": per_day,
             "leg_events": all_counts,
             "legs_excluded": if rate_excluded { vec!["vault rate convertToAssets (no free archive RPC)"] } else { vec![] },
             "peg_band_gate": params.peg.is_some(),
@@ -1243,6 +1334,7 @@ mod tests {
             fee: 0.0001,
             base_idx: 0,
             max_sold_raw: 2_000_000_000,
+            d_base: 6, d_quote: 6, quote_sym: "USDC".into(), locator: "p".into(),
         }
     }
 
@@ -1344,6 +1436,7 @@ mod tests {
             peg: Some((1.0, 10)),
             sanity: None,
             hold_cap_ms: 6 * 3_600_000,
+            bridges: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1360,12 +1453,14 @@ mod tests {
                 id: "a".into(),
                 v4: false,
                 hooked: false,
+                quote_sym: "USDC".into(),
                 ev: a,
             },
             Leg {
                 id: "b".into(),
                 v4: true,
                 hooked: false,
+                quote_sym: "USDC".into(),
                 ev: b,
             },
         ]
@@ -1395,7 +1490,9 @@ mod tests {
 
     fn grid(legs: &[Leg], p: &Params, day0: u64) -> (Vec<(u64, IndexRecord)>, GridStats) {
         let id = resolve_ticker_id("USDAT/USD");
-        run_grid(legs, &quote_at(day0), p, id, day0, day0 + MS_PER_DAY as u64)
+        let mut p2 = Params { bridges: p.bridges.clone(), ..Params { twap_ms: p.twap_ms, max_age_ms: p.max_age_ms, max_dev_bps: p.max_dev_bps, min_depth: p.min_depth, warmup_ms: p.warmup_ms, min_legs: p.min_legs, peg: p.peg, sanity: p.sanity, hold_cap_ms: p.hold_cap_ms } };
+        p2.bridges.insert("USDC".into(), quote_at(day0));
+        run_grid(legs, &quote_at(day0), &p2, id, day0, day0 + MS_PER_DAY as u64)
     }
 
     fn mid(r: &(u64, IndexRecord)) -> f64 {
@@ -1428,6 +1525,7 @@ mod tests {
             id: "a".into(),
             v4: false,
             hooked: false,
+                quote_sym: "USDC".into(),
             ev: vec![(day0 - 3_600_000, 1.0, 1e6)],
         }];
         let mut p = params();
@@ -1446,6 +1544,7 @@ mod tests {
             id: "a".into(),
             v4: false,
             hooked: false,
+                quote_sym: "USDC".into(),
             ev: vec![(day0 - 3_600_000, 1.0, 1e6)],
         }];
         let mut p = params();
@@ -1464,6 +1563,7 @@ mod tests {
                 id: "a".into(),
                 v4: false,
                 hooked: false,
+                quote_sym: "USDC".into(),
                 ev: vec![(day0 - 3_600_000, px, 1e6)],
             }]
         };
@@ -1721,19 +1821,35 @@ mod tests {
     }
 
     #[test]
-    fn shipped_config_selects_the_three_assets_pools() {
+    fn shipped_config_selects_the_manifest_assets_pools() {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config.yml");
         let Ok(sec) = load_section(&p) else { return };
-        for (asset, n) in [("MUSD", 2), ("SYRUPUSDC", 2), ("USDAT", 1)] {
-            let c = sec
-                .pools
-                .iter()
-                .filter(|x| {
-                    x.asset.eq_ignore_ascii_case(asset)
-                        && matches!(x.kind, PoolKind::V4 | PoolKind::Curve)
-                })
-                .count();
+        // Eligible = V3|V4|Curve, non-SVM, no via-chain (counts from config.yml at 12-18; update when pools change).
+        for (asset, n) in [("MUSD",2),("SYRUPUSDC",2),("USDAT",2),("GHO",4),("AUSD",3),("CBBTC",21),("USDTB",1),("CRVUSD",2),("DOLA",2),("FRXUSD",4),("OUSD",2),("WEETH",5),("WSTETH",6)] {
+            let c = sec.pools.iter().filter(|x| {
+                x.asset.eq_ignore_ascii_case(asset)
+                    && matches!(x.kind, PoolKind::V3 | PoolKind::V4 | PoolKind::Curve)
+                    && !x.kind.is_svm() && x.via.is_none()
+            }).count();
             assert_eq!(c, n, "{asset}");
         }
+        // Every eligible pool's chain must resolve a HyperSync id + (for V4) a PoolManager.
+        for x in sec.pools.iter().filter(|x| ASSETS.contains(&x.asset.to_ascii_uppercase().as_str())) {
+            if chain_id(&x.chain).is_err() && matches!(x.kind, PoolKind::V3|PoolKind::V4|PoolKind::Curve) && !x.kind.is_svm() {
+                panic!("{}:{} chain {} has no HyperSync id", x.asset, x.dex, x.chain);
+            }
+        }
+    }
+    #[test]
+    fn v3_swap_parses_like_v4() {
+        let sqrt = (Q96 * 2.0f64.sqrt()) as u128;
+        let (sq, li, ti) = parse_v3_swap(&hex::decode(v4_data(sqrt, 123, 7)).unwrap()).unwrap();
+        assert_eq!((sq, li, ti), (sqrt, 123, 7));
+        // 8-decimal base (cbBTC) vs 6-decimal USDC: price scales by 10^(d1-d0).
+        let mut c = pcfg(true); c.d_base = 8; c.d_quote = 6;
+        let (p8, _) = v4_state(&c, sq, li, ti).unwrap();
+        let mut c6 = pcfg(true);
+        let (p6, _) = v4_state(&c6, sq, li, ti).unwrap();
+        assert!((p8 / p6 - 100.0).abs() < 1e-6, "{p8} vs {p6}");
     }
 }
