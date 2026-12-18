@@ -334,6 +334,7 @@ struct Leg {
 }
 
 /// Quote -> USD marks (ts_ms, open), ts-ascending.
+#[derive(Clone)]
 struct Quote(Vec<(u64, f64)>);
 
 impl Quote {
@@ -366,7 +367,7 @@ impl Quote {
 /// continuous warmup) -> record on mid change or every `HEARTBEAT_MS`.
 fn run_grid(
     legs: &[Leg],
-    q: &Quote,
+    _q: &Quote,
     p: &Params,
     ticker: u64,
     from_ms: u64,
@@ -1199,9 +1200,9 @@ fn main() -> Result<()> {
             floor,
             fee: d.fee_bps as f64 / 1e4,
             base_idx: 0,
-            max_sold_raw: (0.01 * 4.0 * floor * 10f64.powi(dec_of(&d.chain, bt) as i32)) as u128,
-            d_base: dec_of(&d.chain, bt),
-            d_quote: dec_of(&d.chain, qt),
+            max_sold_raw: (0.01 * 4.0 * floor * 10f64.powi(dec_of(&d.chain, &bt) as i32)) as u128,
+            d_base: dec_of(&d.chain, &bt),
+            d_quote: dec_of(&d.chain, &qt),
             quote_sym: d.quote.to_ascii_uppercase(),
             locator: d.locator().unwrap_or("").to_string(),
         };
@@ -1518,7 +1519,19 @@ mod tests {
 
     fn grid(legs: &[Leg], p: &Params, day0: u64) -> (Vec<(u64, IndexRecord)>, GridStats) {
         let id = resolve_ticker_id("USDAT/USD");
-        let mut p2 = Params { bridges: p.bridges.clone(), ..Params { twap_ms: p.twap_ms, max_age_ms: p.max_age_ms, max_dev_bps: p.max_dev_bps, min_depth: p.min_depth, warmup_ms: p.warmup_ms, min_legs: p.min_legs, peg: p.peg, sanity: p.sanity, sanity_bridge: p.sanity_bridge.clone(), hold_cap_ms: p.hold_cap_ms } };
+        let mut p2 = Params {
+            twap_ms: p.twap_ms,
+            max_age_ms: p.max_age_ms,
+            max_dev_bps: p.max_dev_bps,
+            min_depth: p.min_depth,
+            warmup_ms: p.warmup_ms,
+            min_legs: p.min_legs,
+            peg: p.peg,
+            sanity: p.sanity,
+            sanity_bridge: p.sanity_bridge.clone(),
+            hold_cap_ms: p.hold_cap_ms,
+            bridges: p.bridges.clone(),
+        };
         p2.bridges.insert("USDC".into(), quote_at(day0));
         run_grid(legs, &quote_at(day0), &p2, id, day0, day0 + MS_PER_DAY as u64)
     }
