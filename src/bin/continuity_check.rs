@@ -68,8 +68,11 @@ struct Args {
     /// Root holding the reference `.idx` (default: --data-root).
     #[arg(long)]
     ref_root: Option<PathBuf>,
-    /// Jump threshold multiplier K in K * sigma * sqrt(t).
-    #[arg(long, default_value_t = 8.0)]
+    /// Jump threshold multiplier K in K * sigma * sqrt(t). Default 10: the
+    /// largest 60 s move of the 13 on-chain-only series vs its CEX reference on
+    /// known-good 2026-12-14 (GHO/USD vs USDC/USD) is ~8.5 sigma; a real spike
+    /// (or depeg) is far beyond 10 sigma.
+    #[arg(long, default_value_t = 10.0)]
     jump_k: f64,
     /// Window (ms) of the jump returns. 0 = every consecutive row.
     #[arg(long, default_value_t = 60_000)]
