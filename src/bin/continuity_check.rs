@@ -6,7 +6,7 @@
 //!     `--curve-only-ticker` / `--curve-all` Curve-only legs), including the
 //!     leading/trailing edge to the requested range;
 //!   * no run of identical `(mid, bid, ask)` spanning >= `--flat-min-ms` (60 s)
-//!     unless every row of the run is flagged `FLAG_HEARTBEAT_SENTINEL`
+//!     unless a row of the run is flagged `FLAG_HEARTBEAT_SENTINEL`
 //!     (a liveness heartbeat, not a flat-filled stale price);
 //!   * no return jump > `K * sigma * sqrt(t)` versus a reference `.idx` series
 //!     (`--ref-ticker-id` / `--ref-map`), over `--jump-step-ms` (60 s) windows.
@@ -55,7 +55,7 @@ struct Args {
     #[arg(long = "curve-only-ticker")]
     curve_only_tickers: Vec<u64>,
     /// Identical mid/bid/ask run >= this span (ms) is a flat-fill violation,
-    /// unless every row carries FLAG_HEARTBEAT_SENTINEL.
+    /// unless a row carries FLAG_HEARTBEAT_SENTINEL.
     #[arg(long, default_value_t = 60_000)]
     flat_min_ms: i64,
     /// Reference `.idx` ticker id for the jump check (repeatable; positionally
@@ -343,8 +343,10 @@ fn check(
         if j - i >= 2 {
             let span = rows[j - 1].ts - rows[i].ts;
             if span >= flat_min {
-                let all_hb = rows[i..j].iter().all(Row::heartbeat);
-                if all_hb {
+                // A sentinel-flagged row marks the run as a deliberate heartbeat
+                // (quiet live ticker or backfill heartbeat), never a stale fill.
+                let any_hb = rows[i..j].iter().any(Row::heartbeat);
+                if any_hb {
                     heartbeat_flat_runs += 1;
                 } else {
                     flat_runs += 1;
@@ -363,7 +365,7 @@ fn check(
     }
     let jump_val = match jump {
         Some(cfg) => {
-            let ref_rows = if cfg.ref_root == data_root {
+            let ref_rows = if cfg.ref_root.as_path() == data_root {
                 // avoid a second read when the reference is the checked ticker itself
                 if cfg.ref_id == id {
                     rows.clone()

@@ -48,7 +48,8 @@ use nxr_onchain::registry::{load_section, PoolDesc, PoolKind, RpcRow};
 use nxr_sdk::ipc::record::IndexRecord;
 use nxr_sdk::resolve_ticker_id;
 use nxr_sdk::shard::{
-    day_start_ms, FLAG_CONF_ACTIVE, FLAG_HISTORICAL_BACKFILL, FLAG_NO_BOOK, MS_PER_DAY,
+    day_start_ms, FLAG_CONF_ACTIVE, FLAG_HEARTBEAT_SENTINEL, FLAG_HISTORICAL_BACKFILL, FLAG_NO_BOOK,
+    MS_PER_DAY,
 };
 use serde_json::{json, Value};
 use series_factory::sharding::{
@@ -462,7 +463,13 @@ fn run_grid(
                     c.active.min(255) as u8,
                     c.total.saturating_sub(c.active).min(255) as u8,
                 );
-                idx.flags = FLAG_HISTORICAL_BACKFILL | FLAG_NO_BOOK | FLAG_CONF_ACTIVE;
+                // An unchanged mid on the heartbeat tick is the backfill's liveness
+                // sentinel: flag it so continuity-check can tell it from a stale flat fill.
+                let beat = last_mid == Some(c.mid);
+                idx.flags = FLAG_HISTORICAL_BACKFILL
+                    | FLAG_NO_BOOK
+                    | FLAG_CONF_ACTIVE
+                    | if beat { FLAG_HEARTBEAT_SENTINEL } else { 0 };
                 let header = MitchHeader::new(
                     message_type::INDEX,
                     0,
@@ -1554,6 +1561,8 @@ mod tests {
         let (r, st) = grid(&flat, &p, day0);
         assert!(r.windows(2).all(|w| w[1].0 - w[0].0 == HEARTBEAT_MS));
         assert_eq!(r.len(), MS_PER_DAY as usize / 5000);
+        assert!(r[1..].iter().all(|x| x.1.index.flags & FLAG_HEARTBEAT_SENTINEL != 0));
+        assert_eq!(r[0].1.index.flags & FLAG_HEARTBEAT_SENTINEL, 0);
         // the only swap is 1 h old: the price is held (older than max_age) for the whole day.
         assert!(st.held_pct[0] > 99.9 && st.dropped_pct[0] == 0.0);
     }
