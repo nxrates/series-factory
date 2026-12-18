@@ -13,8 +13,10 @@ use anyhow::{bail, Context, Result};
 use chrono::NaiveDate;
 use clap::Parser;
 use nxr_sdk::ipc::record::IndexRecord;
-use nxr_sdk::shard::{idx_dir, list_shards, manifest_path, read_shard_aligned, shard_entry, shard_path, write_manifest, write_shard_atomic, Manifest, ShardRecord, MS_PER_DAY};
-use series_factory::sharding::day_start_ms;
+use nxr_sdk::shard::{
+    day_start_ms, idx_dir, list_shards, manifest_path, read_shard_aligned, shard_entry, shard_path,
+    write_manifest, write_shard_atomic, Manifest, ShardRecord, MS_PER_DAY,
+};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
