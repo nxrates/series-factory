@@ -163,8 +163,13 @@ fn load_rows(
 
 /// Mid at the last row with `ts <= t` (reference series must be ascending).
 fn mid_at(rows: &[Row], t: i64) -> Option<f64> {
+    if rows.is_empty() {
+        return None;
+    }
     let i = rows.partition_point(|r| r.ts <= t);
-    (i > 0).then(|| rows[i - 1].mid)
+    // Before the first row carry the first value (a few ms at the range edge);
+    // a missing reference still has no mid only when the series is empty.
+    Some(rows[i.saturating_sub(1)].mid)
 }
 
 fn sigma_from_reference(rows: &[Row], step_ms: u64, start: i64, end: i64) -> Option<f64> {
@@ -580,6 +585,7 @@ mod tests {
         assert_eq!(r["gaps_over_max"], 0, "{r}");
         assert_eq!(r["flat_fill_runs"], 0, "{r}");
         assert_eq!(r["heartbeat_flat_runs"], 1, "{r}");
+        assert!(r["jump"]["sigma_daily"].as_f64().unwrap() > 0.0, "{r}");
         assert_eq!(r["jumps_over_k"], 0, "{r}");
         assert_eq!(r["ok"], true, "{r}");
         std::fs::remove_dir_all(&root).ok();
