@@ -1,0 +1,176 @@
+//! Runs the `continuity-check` binary end to end on synthetic `.idx` shards:
+//! a known-good window (exit 0) and a known-gappy window (exit 1), including the
+//! reference jump check and the Curve-only 300 s gap allowance.
+
+use mitch::common::message_type;
+use mitch::header::MitchHeader;
+use mitch::index::Index;
+use nxr_sdk::ipc::record::IndexRecord;
+use nxr_sdk::shard::{day_start_ms, idx_dir, shard_path, MS_PER_DAY};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn rec(id: u64, ts_ms: i64, price: f64, flags: u8) -> IndexRecord {
+    let mut idx = Index::new(id, price, price, 0, 0, 0, 1, 0, 1, 0);
+    idx.flags = flags;
+    let header = MitchHeader::new(
+        message_type::INDEX,
+        0,
+        mitch::timestamp::from_epoch_ms(ts_ms),
+        1,
+    );
+    IndexRecord { header, index: idx }
+}
+
+fn write_day(root: &Path, id: u64, date: &str, recs: &[IndexRecord]) {
+    let d = date.parse().unwrap();
+    let dir = idx_dir(root, id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(shard_path(&dir, d, "idx"), bytemuck::cast_slice(recs)).unwrap();
+}
+
+fn tmp(tag: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "continuity-cli-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn run(args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_continuity-check"))
+        .args(args)
+        .output()
+        .expect("run continuity-check");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+fn good_root() -> (PathBuf, u64, u64) {
+    let root = tmp("good");
+    let (id, ref_id) = (901u64, 902u64);
+    let day = "2026-12-01";
+    let d0 = day_start_ms(day.parse().unwrap());
+    let (mut rows, mut refs) = (vec![], vec![]);
+    let mut ref_px = 100.0f64;
+    for k in 0..(MS_PER_DAY / 60_000) {
+        let t = d0 + k * 60_000;
+        let (px, flags) = if (600..660).contains(&k) {
+            (1.0 + 600.0 * 1e-5, 0x01)
+        } else if k >= 660 {
+            (1.0 + (600 + k - 659) as f64 * 1e-5, 0)
+        } else {
+            (1.0 + k as f64 * 1e-5, 0)
+        };
+        rows.push(rec(id, t, px, flags));
+        if k > 0 {
+            ref_px *= if k % 2 == 0 { 1.00001 } else { 0.99999 };
+        }
+        refs.push(rec(ref_id, t, ref_px, 0));
+    }
+    write_day(&root, id, day, &rows);
+    write_day(&root, ref_id, day, &refs);
+    (root, id, ref_id)
+}
+
+#[test]
+fn cli_good_window_exits_zero() {
+    let (root, id, ref_id) = good_root();
+    let (code, out) = run(&[
+        "--data-root", root.to_str().unwrap(),
+        "--ticker-id", &id.to_string(),
+        "--from", "2026-12-01", "--to", "2026-12-01",
+        "--ref-ticker-id", &ref_id.to_string(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "out={out}");
+    assert!(out.contains("\"ok\": true"), "out={out}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn cli_gappy_window_exits_one_and_cli_curve_override_works() {
+    let root = tmp("bad");
+    let bad = 911u64;
+    let curve = 912u64;
+    let day = "2026-12-02";
+    let d0 = day_start_ms(day.parse().unwrap());
+    let mut rows = vec![rec(bad, d0, 1.0, 0)];
+    rows.push(rec(bad, d0 + 180_000, 1.0, 0)); // 180 s gap
+    rows.push(rec(bad, d0 + 180_000, 1.0, 0)); // duplicate ts
+    rows.push(rec(bad, d0 + 120_000, 1.0, 0)); // out of order
+    let mut t = d0 + 240_000;
+    while t < d0 + MS_PER_DAY {
+        rows.push(rec(bad, t, 1.01, 0x01));
+        t += 60_000;
+    }
+    rows.push(rec(bad, d0 + MS_PER_DAY - 1, 1.01, 0x01));
+    write_day(&root, bad, day, &rows);
+    let (code, out) = run(&[
+        "--data-root", root.to_str().unwrap(),
+        "--ticker-id", &bad.to_string(),
+        "--from", "2026-12-02", "--to", "2026-12-02",
+        "--json",
+    ]);
+    assert_eq!(code, 1, "out={out}");
+    assert!(out.contains("\"duplicate_ts\": 1"), "out={out}");
+    assert!(out.contains("\"out_of_order\": 1"), "out={out}");
+    assert!(out.contains("\"gaps_over_max\": 2"), "out={out}");
+    assert!(out.contains("\"ok\": false"), "out={out}");
+
+    // Same 180 s hole with no dup/out-of-order: fails 60 s, passes 300 s Curve-only.
+    let mut crows = vec![rec(curve, d0, 1.0, 0x01)];
+    let mut t = d0 + 180_000;
+    while t < d0 + MS_PER_DAY {
+        crows.push(rec(curve, t, 1.0, 0x01));
+        t += 60_000;
+    }
+    crows.push(rec(curve, d0 + MS_PER_DAY - 1, 1.0, 0x01));
+    write_day(&root, curve, day, &crows);
+    let (code1, out1) = run(&[
+        "--data-root", root.to_str().unwrap(),
+        "--ticker-id", &curve.to_string(),
+        "--from", "2026-12-02", "--to", "2026-12-02",
+        "--json",
+    ]);
+    assert_eq!(code1, 1, "out1={out1}");
+    assert!(out1.contains("\"gaps_over_max\": 1"), "out1={out1}");
+    let (code2, out2) = run(&[
+        "--data-root", root.to_str().unwrap(),
+        "--ticker-id", &curve.to_string(),
+        "--curve-only-ticker", &curve.to_string(),
+        "--from", "2026-12-02", "--to", "2026-12-02",
+        "--json",
+    ]);
+    assert_eq!(code2, 0, "out2={out2}");
+    assert!(out2.contains("\"gaps_over_max\": 0"), "out2={out2}");
+    assert!(out2.contains("\"ok\": true"), "out2={out2}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn cli_ref_map_skips_missing_refs() {
+    let (root, id, _) = good_root();
+    let map = root.join("refs.txt");
+    std::fs::write(&map, format!("{id}=-\n")).unwrap();
+    let (code, out) = run(&[
+        "--data-root", root.to_str().unwrap(),
+        "--ticker-id", &id.to_string(),
+        "--from", "2026-12-01", "--to", "2026-12-01",
+        "--ref-map", map.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "out={out}");
+    assert!(out.contains("\"jump\": null"), "out={out}");
+    // unused helper reference keeps std map import honest if extended
+    let _m: BTreeMap<u64, Option<u64>> = BTreeMap::new();
+    std::fs::remove_dir_all(&root).ok();
+}

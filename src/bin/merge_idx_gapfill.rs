@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use chrono::NaiveDate;
 use clap::Parser;
 use nxr_sdk::ipc::record::IndexRecord;
-use nxr_sdk::shard::{idx_dir, list_shards, manifest_path, read_shard_aligned, shard_entry_for_idx, shard_path, write_manifest, write_shard_atomic, Manifest, ShardRecord, MS_PER_DAY};
+use nxr_sdk::shard::{idx_dir, list_shards, manifest_path, read_shard_aligned, shard_entry, shard_path, write_manifest, write_shard_atomic, Manifest, ShardRecord, MS_PER_DAY};
 use series_factory::sharding::day_start_ms;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -75,7 +75,7 @@ fn main() -> Result<()> {
     if a.commit {
         let mut m = Manifest::new(a.ticker_id.to_string(), a.ticker_id, "idx");
         let mut es = vec![];
-        for (date, p) in list_shards(&pdir, "idx")? { es.push(shard_entry_for_idx(date, &p)?); }
+        for (date, p) in list_shards(&pdir, "idx")? { es.push(shard_entry::<IndexRecord>(date, &p)?); }
         m.set_shards_batch(es);
         write_manifest(&manifest_path(&pdir), &m)?;
     }

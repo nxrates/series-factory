@@ -42,6 +42,7 @@ use mitch::common::message_type;
 use mitch::header::MitchHeader;
 use mitch::index::Index;
 use nxr_onchain::composite::{composite, PoolView};
+use nxr_onchain::events::{CURVE_XCH, V3_SWAP, V3_SWAP_PCS, V4_SWAP};
 use nxr_onchain::pool::{cl_band_depth, twap, v3_price_sqrtpx96, Sample};
 use nxr_onchain::registry::{load_section, PoolDesc, PoolKind, RpcRow};
 use nxr_sdk::ipc::record::IndexRecord;
@@ -71,9 +72,6 @@ const ASSETS: [&str; 13] = [
     "GHO", "AUSD", "CBBTC", "CRVUSD", "USDTB", "WEETH", "FRXUSD", "WSTETH", "OUSD", "SYRUPUSDC", "MUSD",
     "USDAT", "DOLA",
 ];
-const V4_SWAP: &str = "Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)";
-/// Uniswap/Slipstream/PancakeSwap V3 `Swap(address,int256,int256,uint160,uint128,int24)`.
-const V3_SWAP: &str = "Swap(address,int256,int256,uint160,uint128,int24)";
 /// `weights.pool_volume_chains` in config.yml: name -> (hypersync_id, pool_manager).
 /// Read from config at runtime; this table is only the fallback when a chain row lacks the fields.
 const HS_CHAINS: [(&str, u64, &str); 4] = [
@@ -82,7 +80,6 @@ const HS_CHAINS: [(&str, u64, &str); 4] = [
     ("monad", 143, "0x188d586ddcf52439676ca21a244753fa19f9ea8e"),
     ("arbitrum", 42161, "0x360e68faccca8ca495c1b759fd9eee466db9fb32"),
 ];
-const CURVE_XCH: &str = "TokenExchange(address,int128,uint256,int128,uint256)";
 const CURVE_COINS: &str = "0xc6610657";
 const DECIMALS_CALL: &str = "0x313ce567";
 
@@ -316,8 +313,10 @@ struct Params {
     min_legs: usize,
     /// (peg, band_bps); None = no anchor available.
     peg: Option<(f64, u32)>,
-    /// Static USDC-per-token band when there is no peg.
+    /// Static band when there is no peg: on the USD mid, or on the wrapper ratio
+    /// `mid / bridge[quote]` when `sanity_bridge` names the bridge quote (ETH wrappers).
     sanity: Option<(f64, f64)>,
+    sanity_bridge: Option<String>,
     hold_cap_ms: u64,
     /// Quote symbol (upper) -> USD price series. Legs whose quote has no bridge are dropped in the grid.
     bridges: std::collections::BTreeMap<String, Quote>,
@@ -434,9 +433,13 @@ fn run_grid(
                 });
             // c.mid is USD (legs bridged above). Peg/anchor bands are ~1 in USD for stables; fine for the manifest assets.
             let usdc = c.mid;
+            let sanity_px = match p.sanity_bridge.as_deref() {
+                Some(b) => p.bridges.get(b).map_or(f64::NAN, |q| c.mid / q.at(t)),
+                None => usdc,
+            };
             let band = match (p.peg, p.sanity) {
                 (Some((a, bps)), _) => ((usdc / a - 1.0) * 1e4).abs() <= bps as f64,
-                (None, Some((lo, hi))) => (lo..=hi).contains(&usdc),
+                (None, Some((lo, hi))) => sanity_px.is_finite() && (lo..=hi).contains(&sanity_px),
                 (None, None) => true,
             };
             enough && band
@@ -814,12 +817,14 @@ impl Hs {
         from: u64,
         to: u64,
         address: Option<&str>,
-        t0: &str,
+        t0: &[&str],
         t1: Option<&str>,
     ) -> Result<Vec<(Log, u64)>> {
-        let mut sel = json!({"topics": [[t0]]});
+        let tops: Vec<String> = t0.iter().map(|s| topic0(s)).collect();
+        let mut sel = json!({"topics": [tops]});
         if let Some(t1) = t1 {
-            sel["topics"] = json!([[t0], [t1]]);
+            let first = tops.first().cloned().unwrap_or_default();
+            sel["topics"] = json!([[first], [t1]]);
         }
         if let Some(a) = address {
             sel["address"] = json!([a]);
@@ -987,8 +992,13 @@ fn to_events(cfg: &PoolCfg, logs: &[(Log, u64)]) -> (Vec<(u64, f64, f64)>, Count
     };
     let mut ev = vec![];
     for (l, ts) in logs {
+        let parsed = match cfg.kind {
+            PoolKind::V4 => parse_v4_swap(&l.data),
+            PoolKind::V3 => parse_v3_swap(&l.data),
+            _ => None,
+        };
         let st = if matches!(cfg.kind, PoolKind::V4 | PoolKind::V3) {
-            match parse_v4_swap(&l.data).and_then(|(sq, li, ti)| v4_state(cfg, sq, li, ti)) {
+            match parsed.and_then(|(sq, li, ti)| v4_state(cfg, sq, li, ti)) {
                 Some(s) => Some(s),
                 None => {
                     c.parse_dropped += 1;
@@ -1094,6 +1104,14 @@ fn main() -> Result<()> {
     let q = sec.quality.get(&asset);
     let rate_excluded = q.is_some_and(|q| q.rate.is_some());
     let peg = q.and_then(|q| q.peg.map(|p| (p, q.band_bps)));
+    // A rate-excluded asset has no vault-rate anchor here. When every leg is ETH-quoted the
+    // band is on the wrapper ratio (mid / ETH-USD), not the USD mid (WEETH/WSTETH); otherwise
+    // the asset trades near USD (SYRUPUSDC) and the band is on the bridged USD mid.
+    let sanity_bridge = (peg.is_none()
+        && rate_excluded
+        && !descs.is_empty()
+        && descs.iter().all(|d| d.quote.eq_ignore_ascii_case("ETH")))
+    .then(|| "ETH".to_string());
     let mut params = Params {
         twap_ms: sec.twap_secs * 1000,
         max_age_ms: sec.max_age_ms,
@@ -1103,6 +1121,7 @@ fn main() -> Result<()> {
         min_legs: q.and_then(|q| q.min_legs).unwrap_or(sec.min_legs),
         peg,
         sanity: (peg.is_none() && rate_excluded).then_some(RATE_SANITY),
+        sanity_bridge,
         hold_cap_ms: a
             .hold_cap_hours
             .checked_mul(3_600_000)
@@ -1110,7 +1129,7 @@ fn main() -> Result<()> {
         bridges: std::collections::BTreeMap::new(),
     };
     if rate_excluded {
-        eprintln!("warning: {asset}: vault-rate leg excluded (no free archive RPC); pool composite only, static band {RATE_SANITY:?} instead of a rate anchor");
+        eprintln!("warning: {asset}: vault-rate leg excluded (no free archive RPC); pool composite only, static band {RATE_SANITY:?} on {}", params.sanity_bridge.as_deref().map_or_else(|| "USD mid".to_string(), |b| format!("{b} wrapper ratio")));
     }
     // Config sanity: both tokens named; decimals resolved on-chain (any 0..=18).
     let mut dec_cache: std::collections::HashMap<(String, String), u8> = std::collections::HashMap::new();
@@ -1182,7 +1201,7 @@ fn main() -> Result<()> {
         let logs = if d.kind == PoolKind::V3 {
             let addr = d.address.as_deref()
                 .ok_or_else(|| anyhow!("v3 pool without address"))?.to_lowercase();
-            hs.logs(cid, b0, b1, Some(&addr), &topic0(V3_SWAP), None)?
+            hs.logs(cid, b0, b1, Some(&addr), &[V3_SWAP, V3_SWAP_PCS], None)?
         } else if d.kind == PoolKind::V4 {
             let id = d
                 .pool_id
@@ -1194,7 +1213,7 @@ fn main() -> Result<()> {
                 b0,
                 b1,
                 Some(pool_manager(&d.chain)?),
-                &topic0(V4_SWAP),
+                &[V4_SWAP],
                 Some(&id),
             )?
         } else {
@@ -1207,7 +1226,7 @@ fn main() -> Result<()> {
                 Some(i) => i as i128,
                 None => curve_base_idx(&sec.chains[&d.chain].rpcs, &addr, &bt)?,
             };
-            hs.logs(cid, b0, b1, Some(&addr), &topic0(CURVE_XCH), None)?
+            hs.logs(cid, b0, b1, Some(&addr), &[CURVE_XCH], None)?
         };
         let (ev, counts) = to_events(&cfg, &logs);
         check_counts(&cfg.id, &counts)?;
@@ -1290,6 +1309,7 @@ fn main() -> Result<()> {
             "legs_excluded": if rate_excluded { vec!["vault rate convertToAssets (no free archive RPC)"] } else { vec![] },
             "peg_band_gate": params.peg.is_some(),
             "static_sanity_band": params.sanity,
+            "static_sanity_bridge": params.sanity_bridge,
             "leg_held_price_pct": used.iter().zip(&stats.held_pct).collect::<Vec<_>>(),
             "leg_dropped_by_hold_cap_pct": used.iter().zip(&stats.dropped_pct).collect::<Vec<_>>(),
             "hold_cap_hours": a.hold_cap_hours,
@@ -1435,6 +1455,7 @@ mod tests {
             min_legs: 1,
             peg: Some((1.0, 10)),
             sanity: None,
+            sanity_bridge: None,
             hold_cap_ms: 6 * 3_600_000,
             bridges: std::collections::BTreeMap::new(),
         }
@@ -1490,7 +1511,7 @@ mod tests {
 
     fn grid(legs: &[Leg], p: &Params, day0: u64) -> (Vec<(u64, IndexRecord)>, GridStats) {
         let id = resolve_ticker_id("USDAT/USD");
-        let mut p2 = Params { bridges: p.bridges.clone(), ..Params { twap_ms: p.twap_ms, max_age_ms: p.max_age_ms, max_dev_bps: p.max_dev_bps, min_depth: p.min_depth, warmup_ms: p.warmup_ms, min_legs: p.min_legs, peg: p.peg, sanity: p.sanity, hold_cap_ms: p.hold_cap_ms } };
+        let mut p2 = Params { bridges: p.bridges.clone(), ..Params { twap_ms: p.twap_ms, max_age_ms: p.max_age_ms, max_dev_bps: p.max_dev_bps, min_depth: p.min_depth, warmup_ms: p.warmup_ms, min_legs: p.min_legs, peg: p.peg, sanity: p.sanity, sanity_bridge: p.sanity_bridge.clone(), hold_cap_ms: p.hold_cap_ms } };
         p2.bridges.insert("USDC".into(), quote_at(day0));
         run_grid(legs, &quote_at(day0), &p2, id, day0, day0 + MS_PER_DAY as u64)
     }
@@ -1852,4 +1873,51 @@ mod tests {
         let (p6, _) = v4_state(&c6, sq, li, ti).unwrap();
         assert!((p8 / p6 - 100.0).abs() < 1e-6, "{p8} vs {p6}");
     }
+
+    #[test]
+    fn shared_event_topics_match_the_canonical_weights_topics() {
+        assert_eq!(
+            topic0(V3_SWAP),
+            "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67"
+        );
+        assert_eq!(
+            topic0(V3_SWAP_PCS),
+            "0x19b47279256b2a23a1665c810c8d55a1758940ee09377d4f8d26497a3577dc83"
+        );
+        assert_eq!(
+            topic0(V4_SWAP),
+            "0x40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f"
+        );
+        assert_eq!(
+            topic0(CURVE_XCH),
+            "0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140"
+        );
+    }
+
+    #[test]
+    fn wrapper_ratio_band_lets_eth_wrappers_publish() {
+        let (_, day0) = day();
+        let mk = |ratio: f64, eth_usd: f64| {
+            let l = vec![Leg {
+                id: "a".into(),
+                v4: false,
+                hooked: false,
+                quote_sym: "ETH".into(),
+                ev: vec![(day0 - 3_600_000, ratio, 1e6)],
+            }];
+            let mut p = params();
+            (p.peg, p.sanity, p.sanity_bridge) =
+                (None, Some(RATE_SANITY), Some("ETH".to_string()));
+            let mut bridges = std::collections::BTreeMap::new();
+            bridges.insert("ETH".into(), Quote(vec![(day0 - 3_600_000, eth_usd)]));
+            p.bridges = bridges;
+            run_grid(&l, &Quote(vec![(day0 - 3_600_000, eth_usd)]), &p, resolve_ticker_id("WSTETH/USD"), day0, day0 + 3600_000)
+        };
+        // wstETH trades ~1.25 ETH (mid ~3750 USD); a USD-mid band (1.0..1.3) would never pass it.
+        assert!(!mk(1.25, 3000.0).0.is_empty(), "1.25 ETH ratio must pass");
+        assert!(mk(1.40, 3000.0).0.is_empty(), "1.40 ETH ratio must fail");
+        // The same ratio in USD (1.25) passes the old band too, so the bridge ratio is the real test.
+        assert!(!mk(1.05, 3000.0).0.is_empty());
+    }
+
 }
