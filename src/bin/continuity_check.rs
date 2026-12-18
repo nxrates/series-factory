@@ -289,32 +289,36 @@ fn check(
     let mut dup_examples = vec![];
     let mut ooo_examples = vec![];
     let mut prev_ts: Option<i64> = range_start;
+    let mut have_row = false;
     for r in &rows {
-        let dt = r.ts - prev_ts.unwrap_or(r.ts);
-        if prev_ts.is_some() && r.ts == prev_ts.unwrap() {
-            dups += 1;
-            if dup_examples.len() < max_examples {
-                dup_examples.push(serde_json::json!({"ts_ms": r.ts}));
+        if let Some(prev) = prev_ts {
+            let dt = r.ts - prev;
+            if have_row && dt == 0 {
+                dups += 1;
+                if dup_examples.len() < max_examples {
+                    dup_examples.push(serde_json::json!({"ts_ms": r.ts}));
+                }
+            } else if have_row && dt < 0 {
+                ooo += 1;
+                if ooo_examples.len() < max_examples {
+                    ooo_examples.push(serde_json::json!({"prev_ms": prev, "ts_ms": r.ts}));
+                }
             }
-        } else if prev_ts.is_some() && dt < 0 {
-            ooo += 1;
-            if ooo_examples.len() < max_examples {
-                ooo_examples.push(serde_json::json!({"prev_ms": prev_ts, "ts_ms": r.ts}));
+            if dt > max_gap {
+                gap_count += 1;
+                max_gap_seen = max_gap_seen.max(dt);
+                if gaps.len() < max_gaps {
+                    gaps.push(serde_json::json!({
+                        "from_ms": prev, "to_ms": r.ts, "gap_ms": dt,
+                        "leading": !have_row,
+                    }));
+                }
+            } else {
+                max_gap_seen = max_gap_seen.max(dt);
             }
-        }
-        if dt > max_gap {
-            gap_count += 1;
-            max_gap_seen = max_gap_seen.max(dt);
-            if gaps.len() < max_gaps {
-                gaps.push(serde_json::json!({
-                    "from_ms": prev_ts, "to_ms": r.ts, "gap_ms": dt,
-                    "leading": prev_ts == range_start,
-                }));
-            }
-        } else {
-            max_gap_seen = max_gap_seen.max(dt);
         }
         prev_ts = Some(r.ts);
+        have_row = true;
     }
     if let (Some(ended), Some(end)) = (prev_ts, range_end) {
         let dt = end - ended;
