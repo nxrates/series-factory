@@ -598,6 +598,7 @@ mod tests {
             rows.push(rec(bad, d0 + k * 1000, 1.0, 0));
             refs.push(rec(ref_id, d0 + k * 1000, 100.0, 0));
         }
+        rows.push(rec(bad, d0 + 10_000, 1.0, 0));
         rows.push(rec(bad, d0 + 10_000, 1.0, 0)); // duplicate ts
         rows.push(rec(bad, d0 + 5_000, 1.0, 0)); // out of order
         for k in 0..12i64 {

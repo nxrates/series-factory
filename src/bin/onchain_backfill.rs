@@ -197,8 +197,6 @@ struct PoolCfg {
     d_quote: u8,
     /// Pool quote symbol (USDC/ETH/USDT/USDS...), for the bridge in run_grid.
     quote_sym: String,
-    /// Pool locator for the sidecar/leg id (address or pool_id).
-    locator: String,
 }
 
 /// (price, depth) of base in quote after a v4 swap: the live `sample` math, constant-L depth.
@@ -979,9 +977,6 @@ fn resolve_decimals(rpcs: &[RpcRow], token: &str) -> Result<u8> {
         .ok_or_else(|| anyhow!("bad decimals answer for {token}"))?;
     u8::try_from(v).ok().filter(|v| *v <= 18).ok_or_else(|| anyhow!("decimals {v} out of range for {token}"))
 }
-fn assert_decimals_6(rpcs: &[RpcRow], token: &str) -> Result<()> {
-    match resolve_decimals(rpcs, token)? { DEC => Ok(()), v => bail!("token {token} decimals {v} != {DEC}") }
-}
 
 #[derive(Debug, Default, PartialEq)]
 struct Counts {
@@ -1204,7 +1199,6 @@ fn main() -> Result<()> {
             d_base: dec_of(&d.chain, &bt),
             d_quote: dec_of(&d.chain, &qt),
             quote_sym: d.quote.to_ascii_uppercase(),
-            locator: d.locator().unwrap_or("").to_string(),
         };
         let logs = if d.kind == PoolKind::V3 {
             let addr = d.address.as_deref()
@@ -1362,7 +1356,7 @@ mod tests {
             fee: 0.0001,
             base_idx: 0,
             max_sold_raw: 2_000_000_000,
-            d_base: 6, d_quote: 6, quote_sym: "USDC".into(), locator: "p".into(),
+            d_base: 6, d_quote: 6, quote_sym: "USDC".into(),
         }
     }
 
@@ -1891,7 +1885,7 @@ mod tests {
         // 8-decimal base (cbBTC) vs 6-decimal USDC: price scales by 10^(d1-d0).
         let mut c = pcfg(true); c.d_base = 8; c.d_quote = 6;
         let (p8, _) = v4_state(&c, sq, li, ti).unwrap();
-        let mut c6 = pcfg(true);
+        let c6 = pcfg(true);
         let (p6, _) = v4_state(&c6, sq, li, ti).unwrap();
         assert!((p8 / p6 - 100.0).abs() < 1e-6, "{p8} vs {p6}");
     }
