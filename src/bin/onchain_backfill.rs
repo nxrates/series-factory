@@ -378,7 +378,7 @@ fn run_grid(
     };
     let (mut held, mut dropped, mut total) = (vec![0u64; legs.len()], vec![0u64; legs.len()], 0u64);
     // Oldest kept-leg event age at the current tick (ms); sentinel gating below.
-    let mut kept_max_age_ms: u64 = u64::MAX;
+    let mut kept_max_age_ms: u64;
     let start = from_ms.saturating_sub(p.warmup_ms + p.twap_ms) / 1000 * 1000;
     let mut cur = vec![0usize; legs.len()];
     let mut last: Vec<Option<(f64, f64)>> = vec![None; legs.len()];
@@ -1574,7 +1574,7 @@ mod tests {
         let (_, day0) = day();
         // Fresh events every 60 s keep legs fresh (age <= max_age after warmup
         // roll-in): unchanged mid on the heartbeat tick IS sentinel-flagged.
-        let ev: Vec<(u64, f64, f64)> = (0..=(MS_PER_DAY as u64 / 60_000))
+        let ev: Vec<(u64, f64, f64)> = (0..=(MS_PER_DAY as u64 / 60_000) + 20)
             .map(|k| (day0.saturating_sub(600_000) + k * 60_000, 1.0, 1e6)).collect();
         let flat = vec![Leg { id: "a".into(), v4: false, hooked: false, quote_sym: "USDC".into(), ev }];
         let mut p = params();
