@@ -242,3 +242,37 @@ fn cli_late_reference_exits_one() {
     assert!(out.contains("\"ok\": false"), "out={out}");
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn cli_ref_first_row_30s_late_within_tol_exits_zero() {
+    // Live ref stamped at cycle now (first ref row d0+60s on the minute grid, 30s
+    // threshold), checked rows start at d0 exactly, sigma derived (no
+    // --jump-sigma): must pass. The 1h-late case above still fails.
+    let root = tmp("refedge");
+    let (id, ref_id) = (941u64, 942u64);
+    let day = "2026-12-04";
+    let d0 = day_start_ms(day.parse().unwrap());
+    let (mut rows, mut refs) = (vec![], vec![]);
+    let mut ref_px = 100.0f64;
+    let mut t = d0;
+    while t < d0 + MS_PER_DAY {
+        rows.push(rec(id, t, 1.0 + (t / 60_000 % 97) as f64 * 1e-5, 0));
+        if t >= d0 + 30_000 {
+            if t > d0 + 30_000 { ref_px *= if (t / 60_000) % 2 == 0 { 1.00001 } else { 0.99999 }; }
+            refs.push(rec(ref_id, t, ref_px, 0));
+        }
+        t += 60_000;
+    }
+    write_day(&root, id, day, &rows);
+    write_day(&root, ref_id, day, &refs);
+    let (code, out) = run(&[
+        "--data-root", root.to_str().unwrap(),
+        "--ticker-id", &id.to_string(),
+        "--from", "2026-12-04", "--to", "2026-12-04",
+        "--ref-ticker-id", &ref_id.to_string(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "out={out}");
+    assert!(out.contains("\"ok\": true"), "out={out}");
+    std::fs::remove_dir_all(&root).ok();
+}

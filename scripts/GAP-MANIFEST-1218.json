@@ -9604,7 +9604,8 @@
      "native": false,
      "stored_idx_dir": false,
      "gaps": [],
-     "gaps_note": "inherited from native leg WBTC/USD (composed on read)"
+     "gaps_note": "native leg WBTC/USD absent from tdwap.tickers and pool_legs (not a stored composite; composed on read) - gaps unverifiable from this manifest, not empty-clean",
+     "native_leg": "WBTC/USD (absent: not in tdwap.tickers / pool_legs; basis/WBTC.csv gaps are basis-family only)"
     },
     "WBTC/ETH": {
      "ticker": "WBTC/ETH",
@@ -9613,7 +9614,8 @@
      "native": false,
      "stored_idx_dir": false,
      "gaps": [],
-     "gaps_note": "inherited from native leg WBTC/USD (composed on read)"
+     "gaps_note": "native leg WBTC/USD absent from tdwap.tickers and pool_legs (not a stored composite; composed on read) - gaps unverifiable from this manifest, not empty-clean",
+     "native_leg": "WBTC/USD (absent: not in tdwap.tickers / pool_legs; basis/WBTC.csv gaps are basis-family only)"
     },
     "WBTC/EUR": {
      "ticker": "WBTC/EUR",
@@ -9622,7 +9624,8 @@
      "native": false,
      "stored_idx_dir": false,
      "gaps": [],
-     "gaps_note": "inherited from native leg WBTC/USD (composed on read)"
+     "gaps_note": "native leg WBTC/USD absent from tdwap.tickers and pool_legs (not a stored composite; composed on read) - gaps unverifiable from this manifest, not empty-clean",
+     "native_leg": "WBTC/USD (absent: not in tdwap.tickers / pool_legs; basis/WBTC.csv gaps are basis-family only)"
     },
     "WBTC/USDC": {
      "ticker": "WBTC/USDC",
@@ -9631,7 +9634,8 @@
      "native": false,
      "stored_idx_dir": false,
      "gaps": [],
-     "gaps_note": "inherited from native leg WBTC/USD (composed on read)"
+     "gaps_note": "native leg WBTC/USD absent from tdwap.tickers and pool_legs (not a stored composite; composed on read) - gaps unverifiable from this manifest, not empty-clean",
+     "native_leg": "WBTC/USD (absent: not in tdwap.tickers / pool_legs; basis/WBTC.csv gaps are basis-family only)"
     },
     "WBTC/USDT": {
      "ticker": "WBTC/USDT",
@@ -9640,7 +9644,8 @@
      "native": false,
      "stored_idx_dir": false,
      "gaps": [],
-     "gaps_note": "inherited from native leg WBTC/USD (composed on read)"
+     "gaps_note": "native leg WBTC/USD absent from tdwap.tickers and pool_legs (not a stored composite; composed on read) - gaps unverifiable from this manifest, not empty-clean",
+     "native_leg": "WBTC/USD (absent: not in tdwap.tickers / pool_legs; basis/WBTC.csv gaps are basis-family only)"
     },
     "WEETH/ETH": {
      "ticker": "WEETH/ETH",
@@ -10583,7 +10588,7 @@
    }
   },
   "basis": {
-   "description": "Wrapped-basis minute CSVs <data>/basis/<SYM>.csv on Vienna (plus engine-state.json/premium-clamp.json, config/basis.json). Minute grid; gaps > 65 s listed. CBBTC/WBTC resumed 12-18T21:51Z after the 12-15T23:55->21:51 outage; SYRUPUSDC still ends 12-15T23:51Z (stopped, no resume). WBTC has many 180 s+ source holes 12-16 onward.",
+   "description": "Wrapped-basis minute CSVs <data>/basis/<SYM>.csv on Vienna (plus engine-state.json/premium-clamp.json, config/basis.json). Minute grid; gaps > 65 s listed. CBBTC/WBTC resumed 12-18T21:51Z after the 12-15T23:55->21:51 outage; SYRUPUSDC stopped 12-15T23:51Z and resumed 2026-12-18T23:45Z (stop_window re-derived; last 2026-12-19T10:44Z live at re-scan). WBTC has many 180 s+ source holes 12-16 onward.",
    "symbols": {
     "CBBTC": {
      "source": "basis/CBBTC.csv",
@@ -12617,7 +12622,16 @@
        "to": "2026-12-03T11:50:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26549417,
+         "to_block": 26549432
+        },
+        "monad": {
+         "from_block": 127570027,
+         "to_block": 127570623
+        }
+       },
        "utc_from": "2026-12-03T11:47:00Z",
        "utc_to": "2026-12-03T11:50:00Z"
       },
@@ -12626,7 +12640,16 @@
        "to": "2026-12-04T00:48:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26553294,
+         "to_block": 26553309
+        },
+        "monad": {
+         "from_block": 127724576,
+         "to_block": 127725172
+        }
+       },
        "utc_from": "2026-12-04T00:45:00Z",
        "utc_to": "2026-12-04T00:48:00Z"
       },
@@ -12635,7 +12658,16 @@
        "to": "2026-12-04T23:25:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26560062,
+         "to_block": 26560072
+        },
+        "monad": {
+         "from_block": 127994342,
+         "to_block": 127994739
+        }
+       },
        "utc_from": "2026-12-04T23:23:00Z",
        "utc_to": "2026-12-04T23:25:00Z"
       },
@@ -12644,7 +12676,16 @@
        "to": "2026-12-04T23:30:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26560087,
+         "to_block": 26560096
+        },
+        "monad": {
+         "from_block": 127995335,
+         "to_block": 127995733
+        }
+       },
        "utc_from": "2026-12-04T23:28:00Z",
        "utc_to": "2026-12-04T23:30:00Z"
       },
@@ -12653,7 +12694,16 @@
        "to": "2026-12-04T23:34:00Z",
        "gap_ms": 240000,
        "gap_s": 240.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26560096,
+         "to_block": 26560116
+        },
+        "monad": {
+         "from_block": 127995733,
+         "to_block": 127996527
+        }
+       },
        "utc_from": "2026-12-04T23:30:00Z",
        "utc_to": "2026-12-04T23:34:00Z"
       },
@@ -12662,7 +12712,16 @@
        "to": "2026-12-05T17:19:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26565414,
+         "to_block": 26565424
+        },
+        "monad": {
+         "from_block": 128207696,
+         "to_block": 128208094
+        }
+       },
        "utc_from": "2026-12-05T17:17:00Z",
        "utc_to": "2026-12-05T17:19:00Z"
       },
@@ -12671,7 +12730,16 @@
        "to": "2026-12-05T20:22:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26566327,
+         "to_block": 26566337
+        },
+        "monad": {
+         "from_block": 128244096,
+         "to_block": 128244494
+        }
+       },
        "utc_from": "2026-12-05T20:20:00Z",
        "utc_to": "2026-12-05T20:22:00Z"
       },
@@ -12680,7 +12748,16 @@
        "to": "2026-12-06T07:17:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26569594,
+         "to_block": 26569604
+        },
+        "monad": {
+         "from_block": 128374380,
+         "to_block": 128374778
+        }
+       },
        "utc_from": "2026-12-06T07:15:00Z",
        "utc_to": "2026-12-06T07:17:00Z"
       },
@@ -12689,7 +12766,16 @@
        "to": "2026-12-15T23:51:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26639098,
+         "to_block": 26639108
+        },
+        "monad": {
+         "from_block": 131147068,
+         "to_block": 131147465
+        }
+       },
        "utc_from": "2026-12-15T23:49:00Z",
        "utc_to": "2026-12-15T23:51:00Z"
       },
@@ -12698,7 +12784,16 @@
        "to": "2026-12-16T00:01:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26639148,
+         "to_block": 26639158
+        },
+        "monad": {
+         "from_block": 131149052,
+         "to_block": 131149449
+        }
+       },
        "utc_from": "2026-12-15T23:59:00Z",
        "utc_to": "2026-12-16T00:01:00Z"
       },
@@ -12707,7 +12802,16 @@
        "to": "2026-12-16T01:00:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26639442,
+         "to_block": 26639452
+        },
+        "monad": {
+         "from_block": 131160756,
+         "to_block": 131161153
+        }
+       },
        "utc_from": "2026-12-16T00:58:00Z",
        "utc_to": "2026-12-16T01:00:00Z"
       },
@@ -12716,7 +12820,16 @@
        "to": "2026-12-16T02:03:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26639755,
+         "to_block": 26639765
+        },
+        "monad": {
+         "from_block": 131173254,
+         "to_block": 131173650
+        }
+       },
        "utc_from": "2026-12-16T02:01:00Z",
        "utc_to": "2026-12-16T02:03:00Z"
       },
@@ -12725,7 +12838,16 @@
        "to": "2026-12-16T02:25:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26639865,
+         "to_block": 26639875
+        },
+        "monad": {
+         "from_block": 131177618,
+         "to_block": 131178015
+        }
+       },
        "utc_from": "2026-12-16T02:23:00Z",
        "utc_to": "2026-12-16T02:25:00Z"
       },
@@ -12734,7 +12856,16 @@
        "to": "2026-12-16T02:27:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26639875,
+         "to_block": 26639885
+        },
+        "monad": {
+         "from_block": 131178015,
+         "to_block": 131178411
+        }
+       },
        "utc_from": "2026-12-16T02:25:00Z",
        "utc_to": "2026-12-16T02:27:00Z"
       },
@@ -12743,7 +12874,16 @@
        "to": "2026-12-16T02:29:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26639885,
+         "to_block": 26639895
+        },
+        "monad": {
+         "from_block": 131178411,
+         "to_block": 131178808
+        }
+       },
        "utc_from": "2026-12-16T02:27:00Z",
        "utc_to": "2026-12-16T02:29:00Z"
       },
@@ -12752,7 +12892,16 @@
        "to": "2026-12-16T02:34:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26639910,
+         "to_block": 26639920
+        },
+        "monad": {
+         "from_block": 131179403,
+         "to_block": 131179800
+        }
+       },
        "utc_from": "2026-12-16T02:32:00Z",
        "utc_to": "2026-12-16T02:34:00Z"
       },
@@ -12761,7 +12910,16 @@
        "to": "2026-12-16T02:46:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26639965,
+         "to_block": 26639980
+        },
+        "monad": {
+         "from_block": 131181585,
+         "to_block": 131182181
+        }
+       },
        "utc_from": "2026-12-16T02:43:00Z",
        "utc_to": "2026-12-16T02:46:00Z"
       },
@@ -12770,7 +12928,16 @@
        "to": "2026-12-16T02:54:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640010,
+         "to_block": 26640019
+        },
+        "monad": {
+         "from_block": 131183371,
+         "to_block": 131183768
+        }
+       },
        "utc_from": "2026-12-16T02:52:00Z",
        "utc_to": "2026-12-16T02:54:00Z"
       },
@@ -12779,7 +12946,16 @@
        "to": "2026-12-16T02:59:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640034,
+         "to_block": 26640044
+        },
+        "monad": {
+         "from_block": 131184363,
+         "to_block": 131184759
+        }
+       },
        "utc_from": "2026-12-16T02:57:00Z",
        "utc_to": "2026-12-16T02:59:00Z"
       },
@@ -12788,7 +12964,16 @@
        "to": "2026-12-16T03:02:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640049,
+         "to_block": 26640059
+        },
+        "monad": {
+         "from_block": 131184958,
+         "to_block": 131185355
+        }
+       },
        "utc_from": "2026-12-16T03:00:00Z",
        "utc_to": "2026-12-16T03:02:00Z"
       },
@@ -12797,7 +12982,16 @@
        "to": "2026-12-16T03:12:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640099,
+         "to_block": 26640109
+        },
+        "monad": {
+         "from_block": 131186942,
+         "to_block": 131187338
+        }
+       },
        "utc_from": "2026-12-16T03:10:00Z",
        "utc_to": "2026-12-16T03:12:00Z"
       },
@@ -12806,7 +13000,16 @@
        "to": "2026-12-16T03:15:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640114,
+         "to_block": 26640124
+        },
+        "monad": {
+         "from_block": 131187537,
+         "to_block": 131187934
+        }
+       },
        "utc_from": "2026-12-16T03:13:00Z",
        "utc_to": "2026-12-16T03:15:00Z"
       },
@@ -12815,7 +13018,16 @@
        "to": "2026-12-16T03:24:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640159,
+         "to_block": 26640169
+        },
+        "monad": {
+         "from_block": 131189322,
+         "to_block": 131189719
+        }
+       },
        "utc_from": "2026-12-16T03:22:00Z",
        "utc_to": "2026-12-16T03:24:00Z"
       },
@@ -12824,7 +13036,16 @@
        "to": "2026-12-16T03:44:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640254,
+         "to_block": 26640269
+        },
+        "monad": {
+         "from_block": 131193091,
+         "to_block": 131193686
+        }
+       },
        "utc_from": "2026-12-16T03:41:00Z",
        "utc_to": "2026-12-16T03:44:00Z"
       },
@@ -12833,7 +13054,16 @@
        "to": "2026-12-16T03:46:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640269,
+         "to_block": 26640279
+        },
+        "monad": {
+         "from_block": 131193686,
+         "to_block": 131194083
+        }
+       },
        "utc_from": "2026-12-16T03:44:00Z",
        "utc_to": "2026-12-16T03:46:00Z"
       },
@@ -12842,7 +13072,16 @@
        "to": "2026-12-16T03:52:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640298,
+         "to_block": 26640308
+        },
+        "monad": {
+         "from_block": 131194877,
+         "to_block": 131195273
+        }
+       },
        "utc_from": "2026-12-16T03:50:00Z",
        "utc_to": "2026-12-16T03:52:00Z"
       },
@@ -12851,7 +13090,16 @@
        "to": "2026-12-16T04:05:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640358,
+         "to_block": 26640373
+        },
+        "monad": {
+         "from_block": 131197257,
+         "to_block": 131197852
+        }
+       },
        "utc_from": "2026-12-16T04:02:00Z",
        "utc_to": "2026-12-16T04:05:00Z"
       },
@@ -12860,7 +13108,16 @@
        "to": "2026-12-16T04:13:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640403,
+         "to_block": 26640413
+        },
+        "monad": {
+         "from_block": 131199043,
+         "to_block": 131199439
+        }
+       },
        "utc_from": "2026-12-16T04:11:00Z",
        "utc_to": "2026-12-16T04:13:00Z"
       },
@@ -12869,7 +13126,16 @@
        "to": "2026-12-16T04:24:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640453,
+         "to_block": 26640468
+        },
+        "monad": {
+         "from_block": 131201026,
+         "to_block": 131201621
+        }
+       },
        "utc_from": "2026-12-16T04:21:00Z",
        "utc_to": "2026-12-16T04:24:00Z"
       },
@@ -12878,7 +13144,16 @@
        "to": "2026-12-16T04:26:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640468,
+         "to_block": 26640478
+        },
+        "monad": {
+         "from_block": 131201621,
+         "to_block": 131202018
+        }
+       },
        "utc_from": "2026-12-16T04:24:00Z",
        "utc_to": "2026-12-16T04:26:00Z"
       },
@@ -12887,7 +13162,16 @@
        "to": "2026-12-16T04:33:00Z",
        "gap_ms": 240000,
        "gap_s": 240.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640493,
+         "to_block": 26640513
+        },
+        "monad": {
+         "from_block": 131202613,
+         "to_block": 131203407
+        }
+       },
        "utc_from": "2026-12-16T04:29:00Z",
        "utc_to": "2026-12-16T04:33:00Z"
       },
@@ -12896,7 +13180,16 @@
        "to": "2026-12-16T04:36:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640518,
+         "to_block": 26640528
+        },
+        "monad": {
+         "from_block": 131203605,
+         "to_block": 131204002
+        }
+       },
        "utc_from": "2026-12-16T04:34:00Z",
        "utc_to": "2026-12-16T04:36:00Z"
       },
@@ -12905,7 +13198,16 @@
        "to": "2026-12-16T04:43:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640552,
+         "to_block": 26640562
+        },
+        "monad": {
+         "from_block": 131204994,
+         "to_block": 131205391
+        }
+       },
        "utc_from": "2026-12-16T04:41:00Z",
        "utc_to": "2026-12-16T04:43:00Z"
       },
@@ -12914,7 +13216,16 @@
        "to": "2026-12-16T04:45:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640562,
+         "to_block": 26640572
+        },
+        "monad": {
+         "from_block": 131205391,
+         "to_block": 131205787
+        }
+       },
        "utc_from": "2026-12-16T04:43:00Z",
        "utc_to": "2026-12-16T04:45:00Z"
       },
@@ -12923,7 +13234,16 @@
        "to": "2026-12-16T04:53:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640602,
+         "to_block": 26640612
+        },
+        "monad": {
+         "from_block": 131206978,
+         "to_block": 131207374
+        }
+       },
        "utc_from": "2026-12-16T04:51:00Z",
        "utc_to": "2026-12-16T04:53:00Z"
       },
@@ -12932,7 +13252,16 @@
        "to": "2026-12-16T05:03:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640652,
+         "to_block": 26640662
+        },
+        "monad": {
+         "from_block": 131208961,
+         "to_block": 131209358
+        }
+       },
        "utc_from": "2026-12-16T05:01:00Z",
        "utc_to": "2026-12-16T05:03:00Z"
       },
@@ -12941,7 +13270,16 @@
        "to": "2026-12-16T05:24:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640752,
+         "to_block": 26640767
+        },
+        "monad": {
+         "from_block": 131212929,
+         "to_block": 131213524
+        }
+       },
        "utc_from": "2026-12-16T05:21:00Z",
        "utc_to": "2026-12-16T05:24:00Z"
       },
@@ -12950,7 +13288,16 @@
        "to": "2026-12-16T05:35:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640811,
+         "to_block": 26640821
+        },
+        "monad": {
+         "from_block": 131215309,
+         "to_block": 131215706
+        }
+       },
        "utc_from": "2026-12-16T05:33:00Z",
        "utc_to": "2026-12-16T05:35:00Z"
       },
@@ -12959,7 +13306,16 @@
        "to": "2026-12-16T05:41:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640841,
+         "to_block": 26640851
+        },
+        "monad": {
+         "from_block": 131216500,
+         "to_block": 131216896
+        }
+       },
        "utc_from": "2026-12-16T05:39:00Z",
        "utc_to": "2026-12-16T05:41:00Z"
       },
@@ -12968,7 +13324,16 @@
        "to": "2026-12-16T05:47:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640871,
+         "to_block": 26640881
+        },
+        "monad": {
+         "from_block": 131217690,
+         "to_block": 131218087
+        }
+       },
        "utc_from": "2026-12-16T05:45:00Z",
        "utc_to": "2026-12-16T05:47:00Z"
       },
@@ -12977,7 +13342,16 @@
        "to": "2026-12-16T05:49:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640881,
+         "to_block": 26640891
+        },
+        "monad": {
+         "from_block": 131218087,
+         "to_block": 131218483
+        }
+       },
        "utc_from": "2026-12-16T05:47:00Z",
        "utc_to": "2026-12-16T05:49:00Z"
       },
@@ -12986,7 +13360,16 @@
        "to": "2026-12-16T06:02:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26640941,
+         "to_block": 26640956
+        },
+        "monad": {
+         "from_block": 131220467,
+         "to_block": 131221062
+        }
+       },
        "utc_from": "2026-12-16T05:59:00Z",
        "utc_to": "2026-12-16T06:02:00Z"
       },
@@ -12995,7 +13378,16 @@
        "to": "2026-12-16T06:22:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641041,
+         "to_block": 26641056
+        },
+        "monad": {
+         "from_block": 131224435,
+         "to_block": 131225030
+        }
+       },
        "utc_from": "2026-12-16T06:19:00Z",
        "utc_to": "2026-12-16T06:22:00Z"
       },
@@ -13004,7 +13396,16 @@
        "to": "2026-12-16T06:41:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641135,
+         "to_block": 26641150
+        },
+        "monad": {
+         "from_block": 131228204,
+         "to_block": 131228799
+        }
+       },
        "utc_from": "2026-12-16T06:38:00Z",
        "utc_to": "2026-12-16T06:41:00Z"
       },
@@ -13013,7 +13414,16 @@
        "to": "2026-12-16T06:47:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641170,
+         "to_block": 26641180
+        },
+        "monad": {
+         "from_block": 131229593,
+         "to_block": 131229989
+        }
+       },
        "utc_from": "2026-12-16T06:45:00Z",
        "utc_to": "2026-12-16T06:47:00Z"
       },
@@ -13022,7 +13432,16 @@
        "to": "2026-12-16T06:58:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641225,
+         "to_block": 26641235
+        },
+        "monad": {
+         "from_block": 131231775,
+         "to_block": 131232171
+        }
+       },
        "utc_from": "2026-12-16T06:56:00Z",
        "utc_to": "2026-12-16T06:58:00Z"
       },
@@ -13031,7 +13450,16 @@
        "to": "2026-12-16T07:08:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641275,
+         "to_block": 26641285
+        },
+        "monad": {
+         "from_block": 131233758,
+         "to_block": 131234155
+        }
+       },
        "utc_from": "2026-12-16T07:06:00Z",
        "utc_to": "2026-12-16T07:08:00Z"
       },
@@ -13040,7 +13468,16 @@
        "to": "2026-12-16T07:10:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641285,
+         "to_block": 26641295
+        },
+        "monad": {
+         "from_block": 131234155,
+         "to_block": 131234552
+        }
+       },
        "utc_from": "2026-12-16T07:08:00Z",
        "utc_to": "2026-12-16T07:10:00Z"
       },
@@ -13049,7 +13486,16 @@
        "to": "2026-12-16T07:14:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641305,
+         "to_block": 26641315
+        },
+        "monad": {
+         "from_block": 131234949,
+         "to_block": 131235345
+        }
+       },
        "utc_from": "2026-12-16T07:12:00Z",
        "utc_to": "2026-12-16T07:14:00Z"
       },
@@ -13058,7 +13504,16 @@
        "to": "2026-12-16T07:21:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641334,
+         "to_block": 26641349
+        },
+        "monad": {
+         "from_block": 131236139,
+         "to_block": 131236734
+        }
+       },
        "utc_from": "2026-12-16T07:18:00Z",
        "utc_to": "2026-12-16T07:21:00Z"
       },
@@ -13067,7 +13522,16 @@
        "to": "2026-12-16T07:27:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641369,
+         "to_block": 26641379
+        },
+        "monad": {
+         "from_block": 131237528,
+         "to_block": 131237924
+        }
+       },
        "utc_from": "2026-12-16T07:25:00Z",
        "utc_to": "2026-12-16T07:27:00Z"
       },
@@ -13076,7 +13540,16 @@
        "to": "2026-12-16T07:29:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641379,
+         "to_block": 26641389
+        },
+        "monad": {
+         "from_block": 131237924,
+         "to_block": 131238321
+        }
+       },
        "utc_from": "2026-12-16T07:27:00Z",
        "utc_to": "2026-12-16T07:29:00Z"
       },
@@ -13085,7 +13558,16 @@
        "to": "2026-12-16T07:40:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641434,
+         "to_block": 26641444
+        },
+        "monad": {
+         "from_block": 131240106,
+         "to_block": 131240503
+        }
+       },
        "utc_from": "2026-12-16T07:38:00Z",
        "utc_to": "2026-12-16T07:40:00Z"
       },
@@ -13094,7 +13576,16 @@
        "to": "2026-12-16T07:42:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641444,
+         "to_block": 26641454
+        },
+        "monad": {
+         "from_block": 131240503,
+         "to_block": 131240900
+        }
+       },
        "utc_from": "2026-12-16T07:40:00Z",
        "utc_to": "2026-12-16T07:42:00Z"
       },
@@ -13103,7 +13594,16 @@
        "to": "2026-12-16T07:48:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641474,
+         "to_block": 26641484
+        },
+        "monad": {
+         "from_block": 131241693,
+         "to_block": 131242090
+        }
+       },
        "utc_from": "2026-12-16T07:46:00Z",
        "utc_to": "2026-12-16T07:48:00Z"
       },
@@ -13112,7 +13612,16 @@
        "to": "2026-12-16T07:59:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641529,
+         "to_block": 26641539
+        },
+        "monad": {
+         "from_block": 131243876,
+         "to_block": 131244272
+        }
+       },
        "utc_from": "2026-12-16T07:57:00Z",
        "utc_to": "2026-12-16T07:59:00Z"
       },
@@ -13121,7 +13630,16 @@
        "to": "2026-12-16T08:01:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641539,
+         "to_block": 26641549
+        },
+        "monad": {
+         "from_block": 131244272,
+         "to_block": 131244669
+        }
+       },
        "utc_from": "2026-12-16T07:59:00Z",
        "utc_to": "2026-12-16T08:01:00Z"
       },
@@ -13130,7 +13648,16 @@
        "to": "2026-12-16T08:06:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641564,
+         "to_block": 26641574
+        },
+        "monad": {
+         "from_block": 131245264,
+         "to_block": 131245661
+        }
+       },
        "utc_from": "2026-12-16T08:04:00Z",
        "utc_to": "2026-12-16T08:06:00Z"
       },
@@ -13139,7 +13666,16 @@
        "to": "2026-12-16T08:10:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641584,
+         "to_block": 26641594
+        },
+        "monad": {
+         "from_block": 131246058,
+         "to_block": 131246455
+        }
+       },
        "utc_from": "2026-12-16T08:08:00Z",
        "utc_to": "2026-12-16T08:10:00Z"
       },
@@ -13148,7 +13684,16 @@
        "to": "2026-12-16T08:19:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641628,
+         "to_block": 26641638
+        },
+        "monad": {
+         "from_block": 131247843,
+         "to_block": 131248240
+        }
+       },
        "utc_from": "2026-12-16T08:17:00Z",
        "utc_to": "2026-12-16T08:19:00Z"
       },
@@ -13157,7 +13702,16 @@
        "to": "2026-12-16T08:21:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641638,
+         "to_block": 26641648
+        },
+        "monad": {
+         "from_block": 131248240,
+         "to_block": 131248637
+        }
+       },
        "utc_from": "2026-12-16T08:19:00Z",
        "utc_to": "2026-12-16T08:21:00Z"
       },
@@ -13166,7 +13720,16 @@
        "to": "2026-12-16T08:26:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641663,
+         "to_block": 26641673
+        },
+        "monad": {
+         "from_block": 131249232,
+         "to_block": 131249629
+        }
+       },
        "utc_from": "2026-12-16T08:24:00Z",
        "utc_to": "2026-12-16T08:26:00Z"
       },
@@ -13175,7 +13738,16 @@
        "to": "2026-12-16T08:28:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641673,
+         "to_block": 26641683
+        },
+        "monad": {
+         "from_block": 131249629,
+         "to_block": 131250025
+        }
+       },
        "utc_from": "2026-12-16T08:26:00Z",
        "utc_to": "2026-12-16T08:28:00Z"
       },
@@ -13184,7 +13756,16 @@
        "to": "2026-12-16T08:38:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641723,
+         "to_block": 26641733
+        },
+        "monad": {
+         "from_block": 131251612,
+         "to_block": 131252009
+        }
+       },
        "utc_from": "2026-12-16T08:36:00Z",
        "utc_to": "2026-12-16T08:38:00Z"
       },
@@ -13193,7 +13774,16 @@
        "to": "2026-12-16T08:52:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641793,
+         "to_block": 26641803
+        },
+        "monad": {
+         "from_block": 131254390,
+         "to_block": 131254786
+        }
+       },
        "utc_from": "2026-12-16T08:50:00Z",
        "utc_to": "2026-12-16T08:52:00Z"
       },
@@ -13202,7 +13792,16 @@
        "to": "2026-12-16T08:59:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641828,
+         "to_block": 26641838
+        },
+        "monad": {
+         "from_block": 131255778,
+         "to_block": 131256175
+        }
+       },
        "utc_from": "2026-12-16T08:57:00Z",
        "utc_to": "2026-12-16T08:59:00Z"
       },
@@ -13211,7 +13810,16 @@
        "to": "2026-12-16T09:02:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641843,
+         "to_block": 26641853
+        },
+        "monad": {
+         "from_block": 131256373,
+         "to_block": 131256770
+        }
+       },
        "utc_from": "2026-12-16T09:00:00Z",
        "utc_to": "2026-12-16T09:02:00Z"
       },
@@ -13220,7 +13828,16 @@
        "to": "2026-12-16T09:07:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641867,
+         "to_block": 26641877
+        },
+        "monad": {
+         "from_block": 131257365,
+         "to_block": 131257762
+        }
+       },
        "utc_from": "2026-12-16T09:05:00Z",
        "utc_to": "2026-12-16T09:07:00Z"
       },
@@ -13229,7 +13846,16 @@
        "to": "2026-12-16T09:20:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641927,
+         "to_block": 26641942
+        },
+        "monad": {
+         "from_block": 131259746,
+         "to_block": 131260341
+        }
+       },
        "utc_from": "2026-12-16T09:17:00Z",
        "utc_to": "2026-12-16T09:20:00Z"
       },
@@ -13238,7 +13864,16 @@
        "to": "2026-12-16T09:26:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641962,
+         "to_block": 26641972
+        },
+        "monad": {
+         "from_block": 131261134,
+         "to_block": 131261531
+        }
+       },
        "utc_from": "2026-12-16T09:24:00Z",
        "utc_to": "2026-12-16T09:26:00Z"
       },
@@ -13247,7 +13882,16 @@
        "to": "2026-12-16T09:28:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26641972,
+         "to_block": 26641982
+        },
+        "monad": {
+         "from_block": 131261531,
+         "to_block": 131261928
+        }
+       },
        "utc_from": "2026-12-16T09:26:00Z",
        "utc_to": "2026-12-16T09:28:00Z"
       },
@@ -13256,7 +13900,16 @@
        "to": "2026-12-16T09:40:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642027,
+         "to_block": 26642042
+        },
+        "monad": {
+         "from_block": 131263713,
+         "to_block": 131264308
+        }
+       },
        "utc_from": "2026-12-16T09:37:00Z",
        "utc_to": "2026-12-16T09:40:00Z"
       },
@@ -13265,7 +13918,16 @@
        "to": "2026-12-16T09:57:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642117,
+         "to_block": 26642126
+        },
+        "monad": {
+         "from_block": 131267284,
+         "to_block": 131267681
+        }
+       },
        "utc_from": "2026-12-16T09:55:00Z",
        "utc_to": "2026-12-16T09:57:00Z"
       },
@@ -13274,7 +13936,16 @@
        "to": "2026-12-16T09:59:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642126,
+         "to_block": 26642136
+        },
+        "monad": {
+         "from_block": 131267681,
+         "to_block": 131268078
+        }
+       },
        "utc_from": "2026-12-16T09:57:00Z",
        "utc_to": "2026-12-16T09:59:00Z"
       },
@@ -13283,7 +13954,16 @@
        "to": "2026-12-16T10:12:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642191,
+         "to_block": 26642201
+        },
+        "monad": {
+         "from_block": 131270260,
+         "to_block": 131270656
+        }
+       },
        "utc_from": "2026-12-16T10:10:00Z",
        "utc_to": "2026-12-16T10:12:00Z"
       },
@@ -13292,7 +13972,16 @@
        "to": "2026-12-16T10:17:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642216,
+         "to_block": 26642226
+        },
+        "monad": {
+         "from_block": 131271252,
+         "to_block": 131271648
+        }
+       },
        "utc_from": "2026-12-16T10:15:00Z",
        "utc_to": "2026-12-16T10:17:00Z"
       },
@@ -13301,7 +13990,16 @@
        "to": "2026-12-16T10:20:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642231,
+         "to_block": 26642241
+        },
+        "monad": {
+         "from_block": 131271847,
+         "to_block": 131272243
+        }
+       },
        "utc_from": "2026-12-16T10:18:00Z",
        "utc_to": "2026-12-16T10:20:00Z"
       },
@@ -13310,7 +14008,16 @@
        "to": "2026-12-16T10:37:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642316,
+         "to_block": 26642326
+        },
+        "monad": {
+         "from_block": 131275219,
+         "to_block": 131275616
+        }
+       },
        "utc_from": "2026-12-16T10:35:00Z",
        "utc_to": "2026-12-16T10:37:00Z"
       },
@@ -13319,7 +14026,16 @@
        "to": "2026-12-16T10:39:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642326,
+         "to_block": 26642336
+        },
+        "monad": {
+         "from_block": 131275616,
+         "to_block": 131276013
+        }
+       },
        "utc_from": "2026-12-16T10:37:00Z",
        "utc_to": "2026-12-16T10:39:00Z"
       },
@@ -13328,7 +14044,16 @@
        "to": "2026-12-16T10:58:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642415,
+         "to_block": 26642430
+        },
+        "monad": {
+         "from_block": 131279187,
+         "to_block": 131279782
+        }
+       },
        "utc_from": "2026-12-16T10:55:00Z",
        "utc_to": "2026-12-16T10:58:00Z"
       },
@@ -13337,7 +14062,16 @@
        "to": "2026-12-16T11:00:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642430,
+         "to_block": 26642440
+        },
+        "monad": {
+         "from_block": 131279782,
+         "to_block": 131280178
+        }
+       },
        "utc_from": "2026-12-16T10:58:00Z",
        "utc_to": "2026-12-16T11:00:00Z"
       },
@@ -13346,7 +14080,16 @@
        "to": "2026-12-16T11:03:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642445,
+         "to_block": 26642455
+        },
+        "monad": {
+         "from_block": 131280377,
+         "to_block": 131280774
+        }
+       },
        "utc_from": "2026-12-16T11:01:00Z",
        "utc_to": "2026-12-16T11:03:00Z"
       },
@@ -13355,7 +14098,16 @@
        "to": "2026-12-16T11:10:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642480,
+         "to_block": 26642490
+        },
+        "monad": {
+         "from_block": 131281765,
+         "to_block": 131282162
+        }
+       },
        "utc_from": "2026-12-16T11:08:00Z",
        "utc_to": "2026-12-16T11:10:00Z"
       },
@@ -13364,7 +14116,16 @@
        "to": "2026-12-16T11:17:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642515,
+         "to_block": 26642525
+        },
+        "monad": {
+         "from_block": 131283154,
+         "to_block": 131283551
+        }
+       },
        "utc_from": "2026-12-16T11:15:00Z",
        "utc_to": "2026-12-16T11:17:00Z"
       },
@@ -13373,7 +14134,16 @@
        "to": "2026-12-16T11:20:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642525,
+         "to_block": 26642540
+        },
+        "monad": {
+         "from_block": 131283551,
+         "to_block": 131284146
+        }
+       },
        "utc_from": "2026-12-16T11:17:00Z",
        "utc_to": "2026-12-16T11:20:00Z"
       },
@@ -13382,7 +14152,16 @@
        "to": "2026-12-16T11:27:00Z",
        "gap_ms": 360000,
        "gap_s": 360.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642545,
+         "to_block": 26642575
+        },
+        "monad": {
+         "from_block": 131284344,
+         "to_block": 131285535
+        }
+       },
        "utc_from": "2026-12-16T11:21:00Z",
        "utc_to": "2026-12-16T11:27:00Z"
       },
@@ -13391,7 +14170,16 @@
        "to": "2026-12-16T11:38:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642615,
+         "to_block": 26642630
+        },
+        "monad": {
+         "from_block": 131287122,
+         "to_block": 131287717
+        }
+       },
        "utc_from": "2026-12-16T11:35:00Z",
        "utc_to": "2026-12-16T11:38:00Z"
       },
@@ -13400,7 +14188,16 @@
        "to": "2026-12-16T11:57:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642709,
+         "to_block": 26642724
+        },
+        "monad": {
+         "from_block": 131290891,
+         "to_block": 131291486
+        }
+       },
        "utc_from": "2026-12-16T11:54:00Z",
        "utc_to": "2026-12-16T11:57:00Z"
       },
@@ -13409,7 +14206,16 @@
        "to": "2026-12-16T12:02:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642739,
+         "to_block": 26642749
+        },
+        "monad": {
+         "from_block": 131292081,
+         "to_block": 131292478
+        }
+       },
        "utc_from": "2026-12-16T12:00:00Z",
        "utc_to": "2026-12-16T12:02:00Z"
       },
@@ -13418,7 +14224,16 @@
        "to": "2026-12-16T12:05:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642754,
+         "to_block": 26642764
+        },
+        "monad": {
+         "from_block": 131292676,
+         "to_block": 131293073
+        }
+       },
        "utc_from": "2026-12-16T12:03:00Z",
        "utc_to": "2026-12-16T12:05:00Z"
       },
@@ -13427,7 +14242,16 @@
        "to": "2026-12-16T12:16:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642809,
+         "to_block": 26642819
+        },
+        "monad": {
+         "from_block": 131294858,
+         "to_block": 131295255
+        }
+       },
        "utc_from": "2026-12-16T12:14:00Z",
        "utc_to": "2026-12-16T12:16:00Z"
       },
@@ -13436,7 +14260,16 @@
        "to": "2026-12-16T12:22:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642839,
+         "to_block": 26642849
+        },
+        "monad": {
+         "from_block": 131296049,
+         "to_block": 131296445
+        }
+       },
        "utc_from": "2026-12-16T12:20:00Z",
        "utc_to": "2026-12-16T12:22:00Z"
       },
@@ -13445,7 +14278,16 @@
        "to": "2026-12-16T12:25:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642854,
+         "to_block": 26642864
+        },
+        "monad": {
+         "from_block": 131296644,
+         "to_block": 131297040
+        }
+       },
        "utc_from": "2026-12-16T12:23:00Z",
        "utc_to": "2026-12-16T12:25:00Z"
       },
@@ -13454,7 +14296,16 @@
        "to": "2026-12-16T12:37:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642913,
+         "to_block": 26642923
+        },
+        "monad": {
+         "from_block": 131299024,
+         "to_block": 131299421
+        }
+       },
        "utc_from": "2026-12-16T12:35:00Z",
        "utc_to": "2026-12-16T12:37:00Z"
       },
@@ -13463,7 +14314,16 @@
        "to": "2026-12-16T12:49:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642973,
+         "to_block": 26642983
+        },
+        "monad": {
+         "from_block": 131301405,
+         "to_block": 131301802
+        }
+       },
        "utc_from": "2026-12-16T12:47:00Z",
        "utc_to": "2026-12-16T12:49:00Z"
       },
@@ -13472,7 +14332,16 @@
        "to": "2026-12-16T12:54:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26642998,
+         "to_block": 26643008
+        },
+        "monad": {
+         "from_block": 131302397,
+         "to_block": 131302793
+        }
+       },
        "utc_from": "2026-12-16T12:52:00Z",
        "utc_to": "2026-12-16T12:54:00Z"
       },
@@ -13481,7 +14350,16 @@
        "to": "2026-12-16T12:56:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643008,
+         "to_block": 26643018
+        },
+        "monad": {
+         "from_block": 131302793,
+         "to_block": 131303190
+        }
+       },
        "utc_from": "2026-12-16T12:54:00Z",
        "utc_to": "2026-12-16T12:56:00Z"
       },
@@ -13490,7 +14368,16 @@
        "to": "2026-12-16T13:02:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643038,
+         "to_block": 26643048
+        },
+        "monad": {
+         "from_block": 131303984,
+         "to_block": 131304380
+        }
+       },
        "utc_from": "2026-12-16T13:00:00Z",
        "utc_to": "2026-12-16T13:02:00Z"
       },
@@ -13499,7 +14386,16 @@
        "to": "2026-12-16T13:15:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643103,
+         "to_block": 26643113
+        },
+        "monad": {
+         "from_block": 131306563,
+         "to_block": 131306959
+        }
+       },
        "utc_from": "2026-12-16T13:13:00Z",
        "utc_to": "2026-12-16T13:15:00Z"
       },
@@ -13508,7 +14404,16 @@
        "to": "2026-12-16T13:23:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643143,
+         "to_block": 26643153
+        },
+        "monad": {
+         "from_block": 131308150,
+         "to_block": 131308546
+        }
+       },
        "utc_from": "2026-12-16T13:21:00Z",
        "utc_to": "2026-12-16T13:23:00Z"
       },
@@ -13517,7 +14422,16 @@
        "to": "2026-12-16T13:35:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643202,
+         "to_block": 26643212
+        },
+        "monad": {
+         "from_block": 131310530,
+         "to_block": 131310927
+        }
+       },
        "utc_from": "2026-12-16T13:33:00Z",
        "utc_to": "2026-12-16T13:35:00Z"
       },
@@ -13526,7 +14440,16 @@
        "to": "2026-12-16T13:43:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643242,
+         "to_block": 26643252
+        },
+        "monad": {
+         "from_block": 131312117,
+         "to_block": 131312514
+        }
+       },
        "utc_from": "2026-12-16T13:41:00Z",
        "utc_to": "2026-12-16T13:43:00Z"
       },
@@ -13535,7 +14458,16 @@
        "to": "2026-12-16T13:56:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643302,
+         "to_block": 26643317
+        },
+        "monad": {
+         "from_block": 131314498,
+         "to_block": 131315093
+        }
+       },
        "utc_from": "2026-12-16T13:53:00Z",
        "utc_to": "2026-12-16T13:56:00Z"
       },
@@ -13544,7 +14476,16 @@
        "to": "2026-12-16T14:03:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643337,
+         "to_block": 26643352
+        },
+        "monad": {
+         "from_block": 131315886,
+         "to_block": 131316481
+        }
+       },
        "utc_from": "2026-12-16T14:00:00Z",
        "utc_to": "2026-12-16T14:03:00Z"
       },
@@ -13553,7 +14494,16 @@
        "to": "2026-12-16T14:15:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643402,
+         "to_block": 26643412
+        },
+        "monad": {
+         "from_block": 131318465,
+         "to_block": 131318862
+        }
+       },
        "utc_from": "2026-12-16T14:13:00Z",
        "utc_to": "2026-12-16T14:15:00Z"
       },
@@ -13562,7 +14512,16 @@
        "to": "2026-12-16T14:27:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643461,
+         "to_block": 26643471
+        },
+        "monad": {
+         "from_block": 131320846,
+         "to_block": 131321242
+        }
+       },
        "utc_from": "2026-12-16T14:25:00Z",
        "utc_to": "2026-12-16T14:27:00Z"
       },
@@ -13571,7 +14530,16 @@
        "to": "2026-12-16T14:36:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643501,
+         "to_block": 26643516
+        },
+        "monad": {
+         "from_block": 131322433,
+         "to_block": 131323028
+        }
+       },
        "utc_from": "2026-12-16T14:33:00Z",
        "utc_to": "2026-12-16T14:36:00Z"
       },
@@ -13580,7 +14548,16 @@
        "to": "2026-12-16T14:53:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643591,
+         "to_block": 26643601
+        },
+        "monad": {
+         "from_block": 131326003,
+         "to_block": 131326400
+        }
+       },
        "utc_from": "2026-12-16T14:51:00Z",
        "utc_to": "2026-12-16T14:53:00Z"
       },
@@ -13589,7 +14566,16 @@
        "to": "2026-12-16T15:04:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643646,
+         "to_block": 26643656
+        },
+        "monad": {
+         "from_block": 131328186,
+         "to_block": 131328582
+        }
+       },
        "utc_from": "2026-12-16T15:02:00Z",
        "utc_to": "2026-12-16T15:04:00Z"
       },
@@ -13598,7 +14584,16 @@
        "to": "2026-12-16T15:14:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643696,
+         "to_block": 26643705
+        },
+        "monad": {
+         "from_block": 131330169,
+         "to_block": 131330566
+        }
+       },
        "utc_from": "2026-12-16T15:12:00Z",
        "utc_to": "2026-12-16T15:14:00Z"
       },
@@ -13607,7 +14602,16 @@
        "to": "2026-12-16T15:20:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643725,
+         "to_block": 26643735
+        },
+        "monad": {
+         "from_block": 131331360,
+         "to_block": 131331756
+        }
+       },
        "utc_from": "2026-12-16T15:18:00Z",
        "utc_to": "2026-12-16T15:20:00Z"
       },
@@ -13616,7 +14620,16 @@
        "to": "2026-12-16T15:33:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643790,
+         "to_block": 26643800
+        },
+        "monad": {
+         "from_block": 131333938,
+         "to_block": 131334335
+        }
+       },
        "utc_from": "2026-12-16T15:31:00Z",
        "utc_to": "2026-12-16T15:33:00Z"
       },
@@ -13625,7 +14638,16 @@
        "to": "2026-12-16T15:42:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643835,
+         "to_block": 26643845
+        },
+        "monad": {
+         "from_block": 131335724,
+         "to_block": 131336121
+        }
+       },
        "utc_from": "2026-12-16T15:40:00Z",
        "utc_to": "2026-12-16T15:42:00Z"
       },
@@ -13634,7 +14656,16 @@
        "to": "2026-12-16T15:53:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643890,
+         "to_block": 26643900
+        },
+        "monad": {
+         "from_block": 131337906,
+         "to_block": 131338303
+        }
+       },
        "utc_from": "2026-12-16T15:51:00Z",
        "utc_to": "2026-12-16T15:53:00Z"
       },
@@ -13643,7 +14674,16 @@
        "to": "2026-12-16T15:58:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643915,
+         "to_block": 26643925
+        },
+        "monad": {
+         "from_block": 131338898,
+         "to_block": 131339295
+        }
+       },
        "utc_from": "2026-12-16T15:56:00Z",
        "utc_to": "2026-12-16T15:58:00Z"
       },
@@ -13652,7 +14692,16 @@
        "to": "2026-12-16T16:00:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643925,
+         "to_block": 26643935
+        },
+        "monad": {
+         "from_block": 131339295,
+         "to_block": 131339691
+        }
+       },
        "utc_from": "2026-12-16T15:58:00Z",
        "utc_to": "2026-12-16T16:00:00Z"
       },
@@ -13661,7 +14710,16 @@
        "to": "2026-12-16T16:05:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643950,
+         "to_block": 26643960
+        },
+        "monad": {
+         "from_block": 131340287,
+         "to_block": 131340683
+        }
+       },
        "utc_from": "2026-12-16T16:03:00Z",
        "utc_to": "2026-12-16T16:05:00Z"
       },
@@ -13670,7 +14728,16 @@
        "to": "2026-12-16T16:12:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26643979,
+         "to_block": 26643994
+        },
+        "monad": {
+         "from_block": 131341477,
+         "to_block": 131342072
+        }
+       },
        "utc_from": "2026-12-16T16:09:00Z",
        "utc_to": "2026-12-16T16:12:00Z"
       },
@@ -13679,7 +14746,16 @@
        "to": "2026-12-16T16:19:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644019,
+         "to_block": 26644029
+        },
+        "monad": {
+         "from_block": 131343064,
+         "to_block": 131343461
+        }
+       },
        "utc_from": "2026-12-16T16:17:00Z",
        "utc_to": "2026-12-16T16:19:00Z"
       },
@@ -13688,7 +14764,16 @@
        "to": "2026-12-16T16:39:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644119,
+         "to_block": 26644129
+        },
+        "monad": {
+         "from_block": 131347031,
+         "to_block": 131347428
+        }
+       },
        "utc_from": "2026-12-16T16:37:00Z",
        "utc_to": "2026-12-16T16:39:00Z"
       },
@@ -13697,7 +14782,16 @@
        "to": "2026-12-16T16:41:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644129,
+         "to_block": 26644139
+        },
+        "monad": {
+         "from_block": 131347428,
+         "to_block": 131347825
+        }
+       },
        "utc_from": "2026-12-16T16:39:00Z",
        "utc_to": "2026-12-16T16:41:00Z"
       },
@@ -13706,7 +14800,16 @@
        "to": "2026-12-16T16:52:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644179,
+         "to_block": 26644194
+        },
+        "monad": {
+         "from_block": 131349412,
+         "to_block": 131350007
+        }
+       },
        "utc_from": "2026-12-16T16:49:00Z",
        "utc_to": "2026-12-16T16:52:00Z"
       },
@@ -13715,7 +14818,16 @@
        "to": "2026-12-16T17:11:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644278,
+         "to_block": 26644288
+        },
+        "monad": {
+         "from_block": 131353379,
+         "to_block": 131353776
+        }
+       },
        "utc_from": "2026-12-16T17:09:00Z",
        "utc_to": "2026-12-16T17:11:00Z"
       },
@@ -13724,7 +14836,16 @@
        "to": "2026-12-16T17:23:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644338,
+         "to_block": 26644348
+        },
+        "monad": {
+         "from_block": 131355760,
+         "to_block": 131356157
+        }
+       },
        "utc_from": "2026-12-16T17:21:00Z",
        "utc_to": "2026-12-16T17:23:00Z"
       },
@@ -13733,7 +14854,16 @@
        "to": "2026-12-16T17:30:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644373,
+         "to_block": 26644383
+        },
+        "monad": {
+         "from_block": 131357148,
+         "to_block": 131357545
+        }
+       },
        "utc_from": "2026-12-16T17:28:00Z",
        "utc_to": "2026-12-16T17:30:00Z"
       },
@@ -13742,7 +14872,16 @@
        "to": "2026-12-16T17:51:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644478,
+         "to_block": 26644488
+        },
+        "monad": {
+         "from_block": 131361314,
+         "to_block": 131361711
+        }
+       },
        "utc_from": "2026-12-16T17:49:00Z",
        "utc_to": "2026-12-16T17:51:00Z"
       },
@@ -13751,7 +14890,16 @@
        "to": "2026-12-16T18:11:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644577,
+         "to_block": 26644587
+        },
+        "monad": {
+         "from_block": 131365282,
+         "to_block": 131365679
+        }
+       },
        "utc_from": "2026-12-16T18:09:00Z",
        "utc_to": "2026-12-16T18:11:00Z"
       },
@@ -13760,7 +14908,16 @@
        "to": "2026-12-16T18:18:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644612,
+         "to_block": 26644622
+        },
+        "monad": {
+         "from_block": 131366671,
+         "to_block": 131367067
+        }
+       },
        "utc_from": "2026-12-16T18:16:00Z",
        "utc_to": "2026-12-16T18:18:00Z"
       },
@@ -13769,7 +14926,16 @@
        "to": "2026-12-16T18:30:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644667,
+         "to_block": 26644682
+        },
+        "monad": {
+         "from_block": 131368853,
+         "to_block": 131369448
+        }
+       },
        "utc_from": "2026-12-16T18:27:00Z",
        "utc_to": "2026-12-16T18:30:00Z"
       },
@@ -13778,7 +14944,16 @@
        "to": "2026-12-16T18:51:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644771,
+         "to_block": 26644786
+        },
+        "monad": {
+         "from_block": 131373019,
+         "to_block": 131373614
+        }
+       },
        "utc_from": "2026-12-16T18:48:00Z",
        "utc_to": "2026-12-16T18:51:00Z"
       },
@@ -13787,7 +14962,16 @@
        "to": "2026-12-16T18:59:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644816,
+         "to_block": 26644826
+        },
+        "monad": {
+         "from_block": 131374804,
+         "to_block": 131375201
+        }
+       },
        "utc_from": "2026-12-16T18:57:00Z",
        "utc_to": "2026-12-16T18:59:00Z"
       },
@@ -13796,7 +14980,16 @@
        "to": "2026-12-16T19:11:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644871,
+         "to_block": 26644886
+        },
+        "monad": {
+         "from_block": 131376986,
+         "to_block": 131377581
+        }
+       },
        "utc_from": "2026-12-16T19:08:00Z",
        "utc_to": "2026-12-16T19:11:00Z"
       },
@@ -13805,7 +14998,16 @@
        "to": "2026-12-16T19:18:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644911,
+         "to_block": 26644921
+        },
+        "monad": {
+         "from_block": 131378573,
+         "to_block": 131378970
+        }
+       },
        "utc_from": "2026-12-16T19:16:00Z",
        "utc_to": "2026-12-16T19:18:00Z"
       },
@@ -13814,7 +15016,16 @@
        "to": "2026-12-16T19:30:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26644971,
+         "to_block": 26644981
+        },
+        "monad": {
+         "from_block": 131380954,
+         "to_block": 131381350
+        }
+       },
        "utc_from": "2026-12-16T19:28:00Z",
        "utc_to": "2026-12-16T19:30:00Z"
       },
@@ -13823,7 +15034,16 @@
        "to": "2026-12-16T19:49:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645065,
+         "to_block": 26645075
+        },
+        "monad": {
+         "from_block": 131384723,
+         "to_block": 131385120
+        }
+       },
        "utc_from": "2026-12-16T19:47:00Z",
        "utc_to": "2026-12-16T19:49:00Z"
       },
@@ -13832,7 +15052,16 @@
        "to": "2026-12-16T19:55:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645095,
+         "to_block": 26645105
+        },
+        "monad": {
+         "from_block": 131385913,
+         "to_block": 131386310
+        }
+       },
        "utc_from": "2026-12-16T19:53:00Z",
        "utc_to": "2026-12-16T19:55:00Z"
       },
@@ -13841,7 +15070,16 @@
        "to": "2026-12-16T19:58:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645110,
+         "to_block": 26645120
+        },
+        "monad": {
+         "from_block": 131386508,
+         "to_block": 131386905
+        }
+       },
        "utc_from": "2026-12-16T19:56:00Z",
        "utc_to": "2026-12-16T19:58:00Z"
       },
@@ -13850,7 +15088,16 @@
        "to": "2026-12-16T20:10:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645165,
+         "to_block": 26645180
+        },
+        "monad": {
+         "from_block": 131388690,
+         "to_block": 131389285
+        }
+       },
        "utc_from": "2026-12-16T20:07:00Z",
        "utc_to": "2026-12-16T20:10:00Z"
       },
@@ -13859,7 +15106,16 @@
        "to": "2026-12-16T20:17:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645205,
+         "to_block": 26645215
+        },
+        "monad": {
+         "from_block": 131390277,
+         "to_block": 131390674
+        }
+       },
        "utc_from": "2026-12-16T20:15:00Z",
        "utc_to": "2026-12-16T20:17:00Z"
       },
@@ -13868,7 +15124,16 @@
        "to": "2026-12-16T20:31:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645270,
+         "to_block": 26645284
+        },
+        "monad": {
+         "from_block": 131392856,
+         "to_block": 131393451
+        }
+       },
        "utc_from": "2026-12-16T20:28:00Z",
        "utc_to": "2026-12-16T20:31:00Z"
       },
@@ -13877,7 +15142,16 @@
        "to": "2026-12-16T20:52:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645374,
+         "to_block": 26645389
+        },
+        "monad": {
+         "from_block": 131397022,
+         "to_block": 131397617
+        }
+       },
        "utc_from": "2026-12-16T20:49:00Z",
        "utc_to": "2026-12-16T20:52:00Z"
       },
@@ -13886,7 +15160,16 @@
        "to": "2026-12-16T21:00:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645414,
+         "to_block": 26645429
+        },
+        "monad": {
+         "from_block": 131398609,
+         "to_block": 131399204
+        }
+       },
        "utc_from": "2026-12-16T20:57:00Z",
        "utc_to": "2026-12-16T21:00:00Z"
       },
@@ -13895,7 +15178,16 @@
        "to": "2026-12-16T21:09:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645464,
+         "to_block": 26645474
+        },
+        "monad": {
+         "from_block": 131400593,
+         "to_block": 131400990
+        }
+       },
        "utc_from": "2026-12-16T21:07:00Z",
        "utc_to": "2026-12-16T21:09:00Z"
       },
@@ -13904,7 +15196,16 @@
        "to": "2026-12-16T21:11:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645474,
+         "to_block": 26645484
+        },
+        "monad": {
+         "from_block": 131400990,
+         "to_block": 131401386
+        }
+       },
        "utc_from": "2026-12-16T21:09:00Z",
        "utc_to": "2026-12-16T21:11:00Z"
       },
@@ -13913,7 +15214,16 @@
        "to": "2026-12-16T21:30:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645568,
+         "to_block": 26645578
+        },
+        "monad": {
+         "from_block": 131404759,
+         "to_block": 131405156
+        }
+       },
        "utc_from": "2026-12-16T21:28:00Z",
        "utc_to": "2026-12-16T21:30:00Z"
       },
@@ -13922,7 +15232,16 @@
        "to": "2026-12-16T21:32:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645578,
+         "to_block": 26645588
+        },
+        "monad": {
+         "from_block": 131405156,
+         "to_block": 131405552
+        }
+       },
        "utc_from": "2026-12-16T21:30:00Z",
        "utc_to": "2026-12-16T21:32:00Z"
       },
@@ -13931,7 +15250,16 @@
        "to": "2026-12-16T21:38:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645608,
+         "to_block": 26645618
+        },
+        "monad": {
+         "from_block": 131406346,
+         "to_block": 131406743
+        }
+       },
        "utc_from": "2026-12-16T21:36:00Z",
        "utc_to": "2026-12-16T21:38:00Z"
       },
@@ -13940,7 +15268,16 @@
        "to": "2026-12-16T21:50:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645668,
+         "to_block": 26645678
+        },
+        "monad": {
+         "from_block": 131408726,
+         "to_block": 131409123
+        }
+       },
        "utc_from": "2026-12-16T21:48:00Z",
        "utc_to": "2026-12-16T21:50:00Z"
       },
@@ -13949,7 +15286,16 @@
        "to": "2026-12-16T21:54:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645688,
+         "to_block": 26645698
+        },
+        "monad": {
+         "from_block": 131409520,
+         "to_block": 131409917
+        }
+       },
        "utc_from": "2026-12-16T21:52:00Z",
        "utc_to": "2026-12-16T21:54:00Z"
       },
@@ -13958,7 +15304,16 @@
        "to": "2026-12-16T21:58:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645708,
+         "to_block": 26645718
+        },
+        "monad": {
+         "from_block": 131410313,
+         "to_block": 131410710
+        }
+       },
        "utc_from": "2026-12-16T21:56:00Z",
        "utc_to": "2026-12-16T21:58:00Z"
       },
@@ -13967,7 +15322,16 @@
        "to": "2026-12-16T22:11:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645773,
+         "to_block": 26645783
+        },
+        "monad": {
+         "from_block": 131412892,
+         "to_block": 131413289
+        }
+       },
        "utc_from": "2026-12-16T22:09:00Z",
        "utc_to": "2026-12-16T22:11:00Z"
       },
@@ -13976,7 +15340,16 @@
        "to": "2026-12-16T22:13:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645783,
+         "to_block": 26645793
+        },
+        "monad": {
+         "from_block": 131413289,
+         "to_block": 131413686
+        }
+       },
        "utc_from": "2026-12-16T22:11:00Z",
        "utc_to": "2026-12-16T22:13:00Z"
       },
@@ -13985,7 +15358,16 @@
        "to": "2026-12-16T22:17:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645803,
+         "to_block": 26645812
+        },
+        "monad": {
+         "from_block": 131414082,
+         "to_block": 131414479
+        }
+       },
        "utc_from": "2026-12-16T22:15:00Z",
        "utc_to": "2026-12-16T22:17:00Z"
       },
@@ -13994,7 +15376,16 @@
        "to": "2026-12-16T22:20:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645817,
+         "to_block": 26645827
+        },
+        "monad": {
+         "from_block": 131414678,
+         "to_block": 131415074
+        }
+       },
        "utc_from": "2026-12-16T22:18:00Z",
        "utc_to": "2026-12-16T22:20:00Z"
       },
@@ -14003,7 +15394,16 @@
        "to": "2026-12-16T22:32:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645877,
+         "to_block": 26645887
+        },
+        "monad": {
+         "from_block": 131417058,
+         "to_block": 131417455
+        }
+       },
        "utc_from": "2026-12-16T22:30:00Z",
        "utc_to": "2026-12-16T22:32:00Z"
       },
@@ -14012,7 +15412,16 @@
        "to": "2026-12-16T22:53:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26645982,
+         "to_block": 26645992
+        },
+        "monad": {
+         "from_block": 131421224,
+         "to_block": 131421621
+        }
+       },
        "utc_from": "2026-12-16T22:51:00Z",
        "utc_to": "2026-12-16T22:53:00Z"
       },
@@ -14021,7 +15430,16 @@
        "to": "2026-12-16T23:01:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646022,
+         "to_block": 26646032
+        },
+        "monad": {
+         "from_block": 131422811,
+         "to_block": 131423208
+        }
+       },
        "utc_from": "2026-12-16T22:59:00Z",
        "utc_to": "2026-12-16T23:01:00Z"
       },
@@ -14030,7 +15448,16 @@
        "to": "2026-12-16T23:06:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646047,
+         "to_block": 26646057
+        },
+        "monad": {
+         "from_block": 131423803,
+         "to_block": 131424200
+        }
+       },
        "utc_from": "2026-12-16T23:04:00Z",
        "utc_to": "2026-12-16T23:06:00Z"
       },
@@ -14039,7 +15466,16 @@
        "to": "2026-12-16T23:13:00Z",
        "gap_ms": 240000,
        "gap_s": 240.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646071,
+         "to_block": 26646091
+        },
+        "monad": {
+         "from_block": 131424795,
+         "to_block": 131425588
+        }
+       },
        "utc_from": "2026-12-16T23:09:00Z",
        "utc_to": "2026-12-16T23:13:00Z"
       },
@@ -14048,7 +15484,16 @@
        "to": "2026-12-16T23:20:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646116,
+         "to_block": 26646126
+        },
+        "monad": {
+         "from_block": 131426580,
+         "to_block": 131426977
+        }
+       },
        "utc_from": "2026-12-16T23:18:00Z",
        "utc_to": "2026-12-16T23:20:00Z"
       },
@@ -14057,7 +15502,16 @@
        "to": "2026-12-16T23:32:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646176,
+         "to_block": 26646186
+        },
+        "monad": {
+         "from_block": 131428961,
+         "to_block": 131429357
+        }
+       },
        "utc_from": "2026-12-16T23:30:00Z",
        "utc_to": "2026-12-16T23:32:00Z"
       },
@@ -14066,7 +15520,16 @@
        "to": "2026-12-16T23:35:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646191,
+         "to_block": 26646201
+        },
+        "monad": {
+         "from_block": 131429556,
+         "to_block": 131429953
+        }
+       },
        "utc_from": "2026-12-16T23:33:00Z",
        "utc_to": "2026-12-16T23:35:00Z"
       },
@@ -14075,7 +15538,16 @@
        "to": "2026-12-16T23:39:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646211,
+         "to_block": 26646221
+        },
+        "monad": {
+         "from_block": 131430349,
+         "to_block": 131430746
+        }
+       },
        "utc_from": "2026-12-16T23:37:00Z",
        "utc_to": "2026-12-16T23:39:00Z"
       },
@@ -14084,7 +15556,16 @@
        "to": "2026-12-16T23:42:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646226,
+         "to_block": 26646236
+        },
+        "monad": {
+         "from_block": 131430944,
+         "to_block": 131431341
+        }
+       },
        "utc_from": "2026-12-16T23:40:00Z",
        "utc_to": "2026-12-16T23:42:00Z"
       },
@@ -14093,7 +15574,16 @@
        "to": "2026-12-17T00:11:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646370,
+         "to_block": 26646380
+        },
+        "monad": {
+         "from_block": 131436697,
+         "to_block": 131437094
+        }
+       },
        "utc_from": "2026-12-17T00:09:00Z",
        "utc_to": "2026-12-17T00:11:00Z"
       },
@@ -14102,7 +15592,16 @@
        "to": "2026-12-17T00:33:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646480,
+         "to_block": 26646490
+        },
+        "monad": {
+         "from_block": 131441062,
+         "to_block": 131441458
+        }
+       },
        "utc_from": "2026-12-17T00:31:00Z",
        "utc_to": "2026-12-17T00:33:00Z"
       },
@@ -14111,7 +15610,16 @@
        "to": "2026-12-17T00:35:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646490,
+         "to_block": 26646500
+        },
+        "monad": {
+         "from_block": 131441458,
+         "to_block": 131441855
+        }
+       },
        "utc_from": "2026-12-17T00:33:00Z",
        "utc_to": "2026-12-17T00:35:00Z"
       },
@@ -14120,7 +15628,16 @@
        "to": "2026-12-17T00:39:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646510,
+         "to_block": 26646520
+        },
+        "monad": {
+         "from_block": 131442252,
+         "to_block": 131442649
+        }
+       },
        "utc_from": "2026-12-17T00:37:00Z",
        "utc_to": "2026-12-17T00:39:00Z"
       },
@@ -14129,7 +15646,16 @@
        "to": "2026-12-17T00:41:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646520,
+         "to_block": 26646530
+        },
+        "monad": {
+         "from_block": 131442649,
+         "to_block": 131443045
+        }
+       },
        "utc_from": "2026-12-17T00:39:00Z",
        "utc_to": "2026-12-17T00:41:00Z"
       },
@@ -14138,7 +15664,16 @@
        "to": "2026-12-17T00:53:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646580,
+         "to_block": 26646590
+        },
+        "monad": {
+         "from_block": 131445029,
+         "to_block": 131445426
+        }
+       },
        "utc_from": "2026-12-17T00:51:00Z",
        "utc_to": "2026-12-17T00:53:00Z"
       },
@@ -14147,7 +15682,16 @@
        "to": "2026-12-17T00:59:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646609,
+         "to_block": 26646619
+        },
+        "monad": {
+         "from_block": 131446219,
+         "to_block": 131446616
+        }
+       },
        "utc_from": "2026-12-17T00:57:00Z",
        "utc_to": "2026-12-17T00:59:00Z"
       },
@@ -14156,7 +15700,16 @@
        "to": "2026-12-17T01:14:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646684,
+         "to_block": 26646694
+        },
+        "monad": {
+         "from_block": 131449195,
+         "to_block": 131449592
+        }
+       },
        "utc_from": "2026-12-17T01:12:00Z",
        "utc_to": "2026-12-17T01:14:00Z"
       },
@@ -14165,7 +15718,16 @@
        "to": "2026-12-17T01:19:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646709,
+         "to_block": 26646719
+        },
+        "monad": {
+         "from_block": 131450187,
+         "to_block": 131450584
+        }
+       },
        "utc_from": "2026-12-17T01:17:00Z",
        "utc_to": "2026-12-17T01:19:00Z"
       },
@@ -14174,7 +15736,16 @@
        "to": "2026-12-17T01:23:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646729,
+         "to_block": 26646739
+        },
+        "monad": {
+         "from_block": 131450980,
+         "to_block": 131451377
+        }
+       },
        "utc_from": "2026-12-17T01:21:00Z",
        "utc_to": "2026-12-17T01:23:00Z"
       },
@@ -14183,7 +15754,16 @@
        "to": "2026-12-17T01:34:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646784,
+         "to_block": 26646794
+        },
+        "monad": {
+         "from_block": 131453163,
+         "to_block": 131453559
+        }
+       },
        "utc_from": "2026-12-17T01:32:00Z",
        "utc_to": "2026-12-17T01:34:00Z"
       },
@@ -14192,7 +15772,16 @@
        "to": "2026-12-17T01:41:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646819,
+         "to_block": 26646829
+        },
+        "monad": {
+         "from_block": 131454551,
+         "to_block": 131454948
+        }
+       },
        "utc_from": "2026-12-17T01:39:00Z",
        "utc_to": "2026-12-17T01:41:00Z"
       },
@@ -14201,7 +15790,16 @@
        "to": "2026-12-17T01:44:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646834,
+         "to_block": 26646844
+        },
+        "monad": {
+         "from_block": 131455146,
+         "to_block": 131455543
+        }
+       },
        "utc_from": "2026-12-17T01:42:00Z",
        "utc_to": "2026-12-17T01:44:00Z"
       },
@@ -14210,7 +15808,16 @@
        "to": "2026-12-17T01:54:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646883,
+         "to_block": 26646893
+        },
+        "monad": {
+         "from_block": 131457130,
+         "to_block": 131457527
+        }
+       },
        "utc_from": "2026-12-17T01:52:00Z",
        "utc_to": "2026-12-17T01:54:00Z"
       },
@@ -14219,7 +15826,16 @@
        "to": "2026-12-17T02:08:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646953,
+         "to_block": 26646963
+        },
+        "monad": {
+         "from_block": 131459907,
+         "to_block": 131460304
+        }
+       },
        "utc_from": "2026-12-17T02:06:00Z",
        "utc_to": "2026-12-17T02:08:00Z"
       },
@@ -14228,7 +15844,16 @@
        "to": "2026-12-17T02:16:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26646988,
+         "to_block": 26647003
+        },
+        "monad": {
+         "from_block": 131461296,
+         "to_block": 131461891
+        }
+       },
        "utc_from": "2026-12-17T02:13:00Z",
        "utc_to": "2026-12-17T02:16:00Z"
       },
@@ -14237,7 +15862,16 @@
        "to": "2026-12-17T02:23:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647028,
+         "to_block": 26647038
+        },
+        "monad": {
+         "from_block": 131462883,
+         "to_block": 131463280
+        }
+       },
        "utc_from": "2026-12-17T02:21:00Z",
        "utc_to": "2026-12-17T02:23:00Z"
       },
@@ -14246,7 +15880,16 @@
        "to": "2026-12-17T02:35:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647088,
+         "to_block": 26647098
+        },
+        "monad": {
+         "from_block": 131465264,
+         "to_block": 131465660
+        }
+       },
        "utc_from": "2026-12-17T02:33:00Z",
        "utc_to": "2026-12-17T02:35:00Z"
       },
@@ -14255,7 +15898,16 @@
        "to": "2026-12-17T02:43:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647127,
+         "to_block": 26647137
+        },
+        "monad": {
+         "from_block": 131466851,
+         "to_block": 131467247
+        }
+       },
        "utc_from": "2026-12-17T02:41:00Z",
        "utc_to": "2026-12-17T02:43:00Z"
       },
@@ -14264,7 +15916,16 @@
        "to": "2026-12-17T02:51:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647167,
+         "to_block": 26647177
+        },
+        "monad": {
+         "from_block": 131468438,
+         "to_block": 131468834
+        }
+       },
        "utc_from": "2026-12-17T02:49:00Z",
        "utc_to": "2026-12-17T02:51:00Z"
       },
@@ -14273,7 +15934,16 @@
        "to": "2026-12-17T02:57:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647192,
+         "to_block": 26647207
+        },
+        "monad": {
+         "from_block": 131469429,
+         "to_block": 131470025
+        }
+       },
        "utc_from": "2026-12-17T02:54:00Z",
        "utc_to": "2026-12-17T02:57:00Z"
       },
@@ -14282,7 +15952,16 @@
        "to": "2026-12-17T03:17:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647297,
+         "to_block": 26647307
+        },
+        "monad": {
+         "from_block": 131473595,
+         "to_block": 131473992
+        }
+       },
        "utc_from": "2026-12-17T03:15:00Z",
        "utc_to": "2026-12-17T03:17:00Z"
       },
@@ -14291,7 +15970,16 @@
        "to": "2026-12-17T03:22:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647322,
+         "to_block": 26647332
+        },
+        "monad": {
+         "from_block": 131474587,
+         "to_block": 131474984
+        }
+       },
        "utc_from": "2026-12-17T03:20:00Z",
        "utc_to": "2026-12-17T03:22:00Z"
       },
@@ -14300,7 +15988,16 @@
        "to": "2026-12-17T03:36:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647391,
+         "to_block": 26647401
+        },
+        "monad": {
+         "from_block": 131477365,
+         "to_block": 131477761
+        }
+       },
        "utc_from": "2026-12-17T03:34:00Z",
        "utc_to": "2026-12-17T03:36:00Z"
       },
@@ -14309,7 +16006,16 @@
        "to": "2026-12-17T03:38:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647401,
+         "to_block": 26647411
+        },
+        "monad": {
+         "from_block": 131477761,
+         "to_block": 131478158
+        }
+       },
        "utc_from": "2026-12-17T03:36:00Z",
        "utc_to": "2026-12-17T03:38:00Z"
       },
@@ -14318,7 +16024,16 @@
        "to": "2026-12-17T03:44:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647431,
+         "to_block": 26647441
+        },
+        "monad": {
+         "from_block": 131478952,
+         "to_block": 131479348
+        }
+       },
        "utc_from": "2026-12-17T03:42:00Z",
        "utc_to": "2026-12-17T03:44:00Z"
       },
@@ -14327,7 +16042,16 @@
        "to": "2026-12-17T03:57:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647496,
+         "to_block": 26647506
+        },
+        "monad": {
+         "from_block": 131481530,
+         "to_block": 131481927
+        }
+       },
        "utc_from": "2026-12-17T03:55:00Z",
        "utc_to": "2026-12-17T03:57:00Z"
       },
@@ -14336,7 +16060,16 @@
        "to": "2026-12-17T04:16:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647591,
+         "to_block": 26647601
+        },
+        "monad": {
+         "from_block": 131485300,
+         "to_block": 131485696
+        }
+       },
        "utc_from": "2026-12-17T04:14:00Z",
        "utc_to": "2026-12-17T04:16:00Z"
       },
@@ -14345,7 +16078,16 @@
        "to": "2026-12-17T04:37:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647695,
+         "to_block": 26647705
+        },
+        "monad": {
+         "from_block": 131489465,
+         "to_block": 131489862
+        }
+       },
        "utc_from": "2026-12-17T04:35:00Z",
        "utc_to": "2026-12-17T04:37:00Z"
       },
@@ -14354,7 +16096,16 @@
        "to": "2026-12-17T04:46:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647740,
+         "to_block": 26647750
+        },
+        "monad": {
+         "from_block": 131491251,
+         "to_block": 131491648
+        }
+       },
        "utc_from": "2026-12-17T04:44:00Z",
        "utc_to": "2026-12-17T04:46:00Z"
       },
@@ -14363,7 +16114,16 @@
        "to": "2026-12-17T04:57:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647795,
+         "to_block": 26647805
+        },
+        "monad": {
+         "from_block": 131493433,
+         "to_block": 131493830
+        }
+       },
        "utc_from": "2026-12-17T04:55:00Z",
        "utc_to": "2026-12-17T04:57:00Z"
       },
@@ -14372,7 +16132,16 @@
        "to": "2026-12-17T05:00:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647810,
+         "to_block": 26647820
+        },
+        "monad": {
+         "from_block": 131494028,
+         "to_block": 131494425
+        }
+       },
        "utc_from": "2026-12-17T04:58:00Z",
        "utc_to": "2026-12-17T05:00:00Z"
       },
@@ -14381,7 +16150,16 @@
        "to": "2026-12-17T05:19:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647905,
+         "to_block": 26647914
+        },
+        "monad": {
+         "from_block": 131497797,
+         "to_block": 131498194
+        }
+       },
        "utc_from": "2026-12-17T05:17:00Z",
        "utc_to": "2026-12-17T05:19:00Z"
       },
@@ -14390,7 +16168,16 @@
        "to": "2026-12-17T05:33:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647974,
+         "to_block": 26647984
+        },
+        "monad": {
+         "from_block": 131500575,
+         "to_block": 131500971
+        }
+       },
        "utc_from": "2026-12-17T05:31:00Z",
        "utc_to": "2026-12-17T05:33:00Z"
       },
@@ -14399,7 +16186,16 @@
        "to": "2026-12-17T05:38:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26647999,
+         "to_block": 26648009
+        },
+        "monad": {
+         "from_block": 131501566,
+         "to_block": 131501963
+        }
+       },
        "utc_from": "2026-12-17T05:36:00Z",
        "utc_to": "2026-12-17T05:38:00Z"
       },
@@ -14408,7 +16204,16 @@
        "to": "2026-12-17T05:41:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648014,
+         "to_block": 26648024
+        },
+        "monad": {
+         "from_block": 131502162,
+         "to_block": 131502558
+        }
+       },
        "utc_from": "2026-12-17T05:39:00Z",
        "utc_to": "2026-12-17T05:41:00Z"
       },
@@ -14417,7 +16222,16 @@
        "to": "2026-12-17T05:46:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648039,
+         "to_block": 26648049
+        },
+        "monad": {
+         "from_block": 131503153,
+         "to_block": 131503550
+        }
+       },
        "utc_from": "2026-12-17T05:44:00Z",
        "utc_to": "2026-12-17T05:46:00Z"
       },
@@ -14426,7 +16240,16 @@
        "to": "2026-12-17T06:00:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648109,
+         "to_block": 26648119
+        },
+        "monad": {
+         "from_block": 131505931,
+         "to_block": 131506327
+        }
+       },
        "utc_from": "2026-12-17T05:58:00Z",
        "utc_to": "2026-12-17T06:00:00Z"
       },
@@ -14435,7 +16258,16 @@
        "to": "2026-12-17T06:20:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648203,
+         "to_block": 26648218
+        },
+        "monad": {
+         "from_block": 131509700,
+         "to_block": 131510295
+        }
+       },
        "utc_from": "2026-12-17T06:17:00Z",
        "utc_to": "2026-12-17T06:20:00Z"
       },
@@ -14444,7 +16276,16 @@
        "to": "2026-12-17T06:39:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648303,
+         "to_block": 26648313
+        },
+        "monad": {
+         "from_block": 131513667,
+         "to_block": 131514064
+        }
+       },
        "utc_from": "2026-12-17T06:37:00Z",
        "utc_to": "2026-12-17T06:39:00Z"
       },
@@ -14453,7 +16294,16 @@
        "to": "2026-12-17T06:42:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648318,
+         "to_block": 26648328
+        },
+        "monad": {
+         "from_block": 131514263,
+         "to_block": 131514659
+        }
+       },
        "utc_from": "2026-12-17T06:40:00Z",
        "utc_to": "2026-12-17T06:42:00Z"
       },
@@ -14462,7 +16312,16 @@
        "to": "2026-12-17T06:53:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648373,
+         "to_block": 26648383
+        },
+        "monad": {
+         "from_block": 131516445,
+         "to_block": 131516841
+        }
+       },
        "utc_from": "2026-12-17T06:51:00Z",
        "utc_to": "2026-12-17T06:53:00Z"
       },
@@ -14471,7 +16330,16 @@
        "to": "2026-12-17T06:59:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648403,
+         "to_block": 26648413
+        },
+        "monad": {
+         "from_block": 131517635,
+         "to_block": 131518032
+        }
+       },
        "utc_from": "2026-12-17T06:57:00Z",
        "utc_to": "2026-12-17T06:59:00Z"
       },
@@ -14480,7 +16348,16 @@
        "to": "2026-12-17T07:01:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648413,
+         "to_block": 26648423
+        },
+        "monad": {
+         "from_block": 131518032,
+         "to_block": 131518428
+        }
+       },
        "utc_from": "2026-12-17T06:59:00Z",
        "utc_to": "2026-12-17T07:01:00Z"
       },
@@ -14489,7 +16366,16 @@
        "to": "2026-12-17T07:20:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648507,
+         "to_block": 26648517
+        },
+        "monad": {
+         "from_block": 131521801,
+         "to_block": 131522198
+        }
+       },
        "utc_from": "2026-12-17T07:18:00Z",
        "utc_to": "2026-12-17T07:20:00Z"
       },
@@ -14498,7 +16384,16 @@
        "to": "2026-12-17T07:26:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648537,
+         "to_block": 26648547
+        },
+        "monad": {
+         "from_block": 131522991,
+         "to_block": 131523388
+        }
+       },
        "utc_from": "2026-12-17T07:24:00Z",
        "utc_to": "2026-12-17T07:26:00Z"
       },
@@ -14507,7 +16402,16 @@
        "to": "2026-12-17T07:38:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648597,
+         "to_block": 26648607
+        },
+        "monad": {
+         "from_block": 131525372,
+         "to_block": 131525768
+        }
+       },
        "utc_from": "2026-12-17T07:36:00Z",
        "utc_to": "2026-12-17T07:38:00Z"
       },
@@ -14516,7 +16420,16 @@
        "to": "2026-12-17T07:40:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648607,
+         "to_block": 26648617
+        },
+        "monad": {
+         "from_block": 131525768,
+         "to_block": 131526165
+        }
+       },
        "utc_from": "2026-12-17T07:38:00Z",
        "utc_to": "2026-12-17T07:40:00Z"
       },
@@ -14525,7 +16438,16 @@
        "to": "2026-12-17T07:45:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648632,
+         "to_block": 26648642
+        },
+        "monad": {
+         "from_block": 131526760,
+         "to_block": 131527157
+        }
+       },
        "utc_from": "2026-12-17T07:43:00Z",
        "utc_to": "2026-12-17T07:45:00Z"
       },
@@ -14534,7 +16456,16 @@
        "to": "2026-12-17T07:59:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648701,
+         "to_block": 26648711
+        },
+        "monad": {
+         "from_block": 131529537,
+         "to_block": 131529934
+        }
+       },
        "utc_from": "2026-12-17T07:57:00Z",
        "utc_to": "2026-12-17T07:59:00Z"
       },
@@ -14543,7 +16474,16 @@
        "to": "2026-12-17T08:08:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648741,
+         "to_block": 26648756
+        },
+        "monad": {
+         "from_block": 131531124,
+         "to_block": 131531720
+        }
+       },
        "utc_from": "2026-12-17T08:05:00Z",
        "utc_to": "2026-12-17T08:08:00Z"
       },
@@ -14552,7 +16492,16 @@
        "to": "2026-12-17T08:13:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648771,
+         "to_block": 26648781
+        },
+        "monad": {
+         "from_block": 131532315,
+         "to_block": 131532712
+        }
+       },
        "utc_from": "2026-12-17T08:11:00Z",
        "utc_to": "2026-12-17T08:13:00Z"
       },
@@ -14561,7 +16510,16 @@
        "to": "2026-12-17T08:26:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648836,
+         "to_block": 26648846
+        },
+        "monad": {
+         "from_block": 131534894,
+         "to_block": 131535290
+        }
+       },
        "utc_from": "2026-12-17T08:24:00Z",
        "utc_to": "2026-12-17T08:26:00Z"
       },
@@ -14570,7 +16528,16 @@
        "to": "2026-12-17T08:40:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648906,
+         "to_block": 26648916
+        },
+        "monad": {
+         "from_block": 131537671,
+         "to_block": 131538068
+        }
+       },
        "utc_from": "2026-12-17T08:38:00Z",
        "utc_to": "2026-12-17T08:40:00Z"
       },
@@ -14579,7 +16546,16 @@
        "to": "2026-12-17T08:42:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26648916,
+         "to_block": 26648926
+        },
+        "monad": {
+         "from_block": 131538068,
+         "to_block": 131538464
+        }
+       },
        "utc_from": "2026-12-17T08:40:00Z",
        "utc_to": "2026-12-17T08:42:00Z"
       },
@@ -14588,7 +16564,16 @@
        "to": "2026-12-17T09:00:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649005,
+         "to_block": 26649015
+        },
+        "monad": {
+         "from_block": 131541638,
+         "to_block": 131542035
+        }
+       },
        "utc_from": "2026-12-17T08:58:00Z",
        "utc_to": "2026-12-17T09:00:00Z"
       },
@@ -14597,7 +16582,16 @@
        "to": "2026-12-17T09:07:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649040,
+         "to_block": 26649050
+        },
+        "monad": {
+         "from_block": 131543027,
+         "to_block": 131543424
+        }
+       },
        "utc_from": "2026-12-17T09:05:00Z",
        "utc_to": "2026-12-17T09:07:00Z"
       },
@@ -14606,7 +16600,16 @@
        "to": "2026-12-17T09:18:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649095,
+         "to_block": 26649105
+        },
+        "monad": {
+         "from_block": 131545209,
+         "to_block": 131545606
+        }
+       },
        "utc_from": "2026-12-17T09:16:00Z",
        "utc_to": "2026-12-17T09:18:00Z"
       },
@@ -14615,7 +16618,16 @@
        "to": "2026-12-17T09:21:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649110,
+         "to_block": 26649120
+        },
+        "monad": {
+         "from_block": 131545804,
+         "to_block": 131546201
+        }
+       },
        "utc_from": "2026-12-17T09:19:00Z",
        "utc_to": "2026-12-17T09:21:00Z"
       },
@@ -14624,7 +16636,16 @@
        "to": "2026-12-17T09:28:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649145,
+         "to_block": 26649155
+        },
+        "monad": {
+         "from_block": 131547193,
+         "to_block": 131547590
+        }
+       },
        "utc_from": "2026-12-17T09:26:00Z",
        "utc_to": "2026-12-17T09:28:00Z"
       },
@@ -14633,7 +16654,16 @@
        "to": "2026-12-17T09:40:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649205,
+         "to_block": 26649215
+        },
+        "monad": {
+         "from_block": 131549573,
+         "to_block": 131549970
+        }
+       },
        "utc_from": "2026-12-17T09:38:00Z",
        "utc_to": "2026-12-17T09:40:00Z"
       },
@@ -14642,7 +16672,16 @@
        "to": "2026-12-17T09:42:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649215,
+         "to_block": 26649224
+        },
+        "monad": {
+         "from_block": 131549970,
+         "to_block": 131550367
+        }
+       },
        "utc_from": "2026-12-17T09:40:00Z",
        "utc_to": "2026-12-17T09:42:00Z"
       },
@@ -14651,7 +16690,16 @@
        "to": "2026-12-17T10:00:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649304,
+         "to_block": 26649314
+        },
+        "monad": {
+         "from_block": 131553541,
+         "to_block": 131553938
+        }
+       },
        "utc_from": "2026-12-17T09:58:00Z",
        "utc_to": "2026-12-17T10:00:00Z"
       },
@@ -14660,7 +16708,16 @@
        "to": "2026-12-17T10:06:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649334,
+         "to_block": 26649344
+        },
+        "monad": {
+         "from_block": 131554731,
+         "to_block": 131555128
+        }
+       },
        "utc_from": "2026-12-17T10:04:00Z",
        "utc_to": "2026-12-17T10:06:00Z"
       },
@@ -14669,7 +16726,16 @@
        "to": "2026-12-17T10:08:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649344,
+         "to_block": 26649354
+        },
+        "monad": {
+         "from_block": 131555128,
+         "to_block": 131555525
+        }
+       },
        "utc_from": "2026-12-17T10:06:00Z",
        "utc_to": "2026-12-17T10:08:00Z"
       },
@@ -14678,7 +16744,16 @@
        "to": "2026-12-17T10:20:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649404,
+         "to_block": 26649414
+        },
+        "monad": {
+         "from_block": 131557509,
+         "to_block": 131557905
+        }
+       },
        "utc_from": "2026-12-17T10:18:00Z",
        "utc_to": "2026-12-17T10:20:00Z"
       },
@@ -14687,7 +16762,16 @@
        "to": "2026-12-17T10:22:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649414,
+         "to_block": 26649424
+        },
+        "monad": {
+         "from_block": 131557905,
+         "to_block": 131558302
+        }
+       },
        "utc_from": "2026-12-17T10:20:00Z",
        "utc_to": "2026-12-17T10:22:00Z"
       },
@@ -14696,7 +16780,16 @@
        "to": "2026-12-17T10:26:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649434,
+         "to_block": 26649444
+        },
+        "monad": {
+         "from_block": 131558699,
+         "to_block": 131559096
+        }
+       },
        "utc_from": "2026-12-17T10:24:00Z",
        "utc_to": "2026-12-17T10:26:00Z"
       },
@@ -14705,7 +16798,16 @@
        "to": "2026-12-17T10:29:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649449,
+         "to_block": 26649459
+        },
+        "monad": {
+         "from_block": 131559294,
+         "to_block": 131559691
+        }
+       },
        "utc_from": "2026-12-17T10:27:00Z",
        "utc_to": "2026-12-17T10:29:00Z"
       },
@@ -14714,7 +16816,16 @@
        "to": "2026-12-17T10:42:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649513,
+         "to_block": 26649523
+        },
+        "monad": {
+         "from_block": 131561873,
+         "to_block": 131562270
+        }
+       },
        "utc_from": "2026-12-17T10:40:00Z",
        "utc_to": "2026-12-17T10:42:00Z"
       },
@@ -14723,7 +16834,16 @@
        "to": "2026-12-17T10:46:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649533,
+         "to_block": 26649543
+        },
+        "monad": {
+         "from_block": 131562666,
+         "to_block": 131563063
+        }
+       },
        "utc_from": "2026-12-17T10:44:00Z",
        "utc_to": "2026-12-17T10:46:00Z"
       },
@@ -14732,7 +16852,16 @@
        "to": "2026-12-17T10:49:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649543,
+         "to_block": 26649558
+        },
+        "monad": {
+         "from_block": 131563063,
+         "to_block": 131563658
+        }
+       },
        "utc_from": "2026-12-17T10:46:00Z",
        "utc_to": "2026-12-17T10:49:00Z"
       },
@@ -14741,7 +16870,16 @@
        "to": "2026-12-17T11:02:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649613,
+         "to_block": 26649623
+        },
+        "monad": {
+         "from_block": 131565840,
+         "to_block": 131566237
+        }
+       },
        "utc_from": "2026-12-17T11:00:00Z",
        "utc_to": "2026-12-17T11:02:00Z"
       },
@@ -14750,7 +16888,16 @@
        "to": "2026-12-17T11:07:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649638,
+         "to_block": 26649648
+        },
+        "monad": {
+         "from_block": 131566832,
+         "to_block": 131567229
+        }
+       },
        "utc_from": "2026-12-17T11:05:00Z",
        "utc_to": "2026-12-17T11:07:00Z"
       },
@@ -14759,7 +16906,16 @@
        "to": "2026-12-17T11:09:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649648,
+         "to_block": 26649658
+        },
+        "monad": {
+         "from_block": 131567229,
+         "to_block": 131567626
+        }
+       },
        "utc_from": "2026-12-17T11:07:00Z",
        "utc_to": "2026-12-17T11:09:00Z"
       },
@@ -14768,7 +16924,16 @@
        "to": "2026-12-17T11:23:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649713,
+         "to_block": 26649728
+        },
+        "monad": {
+         "from_block": 131569808,
+         "to_block": 131570403
+        }
+       },
        "utc_from": "2026-12-17T11:20:00Z",
        "utc_to": "2026-12-17T11:23:00Z"
       },
@@ -14777,7 +16942,16 @@
        "to": "2026-12-17T11:43:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649812,
+         "to_block": 26649827
+        },
+        "monad": {
+         "from_block": 131573775,
+         "to_block": 131574371
+        }
+       },
        "utc_from": "2026-12-17T11:40:00Z",
        "utc_to": "2026-12-17T11:43:00Z"
       },
@@ -14786,7 +16960,16 @@
        "to": "2026-12-17T11:51:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649857,
+         "to_block": 26649867
+        },
+        "monad": {
+         "from_block": 131575561,
+         "to_block": 131575958
+        }
+       },
        "utc_from": "2026-12-17T11:49:00Z",
        "utc_to": "2026-12-17T11:51:00Z"
       },
@@ -14795,7 +16978,16 @@
        "to": "2026-12-17T12:03:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649917,
+         "to_block": 26649927
+        },
+        "monad": {
+         "from_block": 131577941,
+         "to_block": 131578338
+        }
+       },
        "utc_from": "2026-12-17T12:01:00Z",
        "utc_to": "2026-12-17T12:03:00Z"
       },
@@ -14804,7 +16996,16 @@
        "to": "2026-12-17T12:11:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26649957,
+         "to_block": 26649967
+        },
+        "monad": {
+         "from_block": 131579528,
+         "to_block": 131579925
+        }
+       },
        "utc_from": "2026-12-17T12:09:00Z",
        "utc_to": "2026-12-17T12:11:00Z"
       },
@@ -14813,7 +17014,16 @@
        "to": "2026-12-17T12:23:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650016,
+         "to_block": 26650026
+        },
+        "monad": {
+         "from_block": 131581909,
+         "to_block": 131582306
+        }
+       },
        "utc_from": "2026-12-17T12:21:00Z",
        "utc_to": "2026-12-17T12:23:00Z"
       },
@@ -14822,7 +17032,16 @@
        "to": "2026-12-17T12:45:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650126,
+         "to_block": 26650136
+        },
+        "monad": {
+         "from_block": 131586273,
+         "to_block": 131586670
+        }
+       },
        "utc_from": "2026-12-17T12:43:00Z",
        "utc_to": "2026-12-17T12:45:00Z"
       },
@@ -14831,7 +17050,16 @@
        "to": "2026-12-17T13:05:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650226,
+         "to_block": 26650236
+        },
+        "monad": {
+         "from_block": 131590241,
+         "to_block": 131590637
+        }
+       },
        "utc_from": "2026-12-17T13:03:00Z",
        "utc_to": "2026-12-17T13:05:00Z"
       },
@@ -14840,7 +17068,16 @@
        "to": "2026-12-17T13:26:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650330,
+         "to_block": 26650340
+        },
+        "monad": {
+         "from_block": 131594407,
+         "to_block": 131594803
+        }
+       },
        "utc_from": "2026-12-17T13:24:00Z",
        "utc_to": "2026-12-17T13:26:00Z"
       },
@@ -14849,7 +17086,16 @@
        "to": "2026-12-17T13:34:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650370,
+         "to_block": 26650380
+        },
+        "monad": {
+         "from_block": 131595994,
+         "to_block": 131596390
+        }
+       },
        "utc_from": "2026-12-17T13:32:00Z",
        "utc_to": "2026-12-17T13:34:00Z"
       },
@@ -14858,7 +17104,16 @@
        "to": "2026-12-17T13:47:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650435,
+         "to_block": 26650445
+        },
+        "monad": {
+         "from_block": 131598572,
+         "to_block": 131598969
+        }
+       },
        "utc_from": "2026-12-17T13:45:00Z",
        "utc_to": "2026-12-17T13:47:00Z"
       },
@@ -14867,7 +17122,16 @@
        "to": "2026-12-17T13:49:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650445,
+         "to_block": 26650455
+        },
+        "monad": {
+         "from_block": 131598969,
+         "to_block": 131599366
+        }
+       },
        "utc_from": "2026-12-17T13:47:00Z",
        "utc_to": "2026-12-17T13:49:00Z"
       },
@@ -14876,7 +17140,16 @@
        "to": "2026-12-17T13:55:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650475,
+         "to_block": 26650485
+        },
+        "monad": {
+         "from_block": 131600159,
+         "to_block": 131600556
+        }
+       },
        "utc_from": "2026-12-17T13:53:00Z",
        "utc_to": "2026-12-17T13:55:00Z"
       },
@@ -14885,7 +17158,16 @@
        "to": "2026-12-17T14:14:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650569,
+         "to_block": 26650579
+        },
+        "monad": {
+         "from_block": 131603929,
+         "to_block": 131604325
+        }
+       },
        "utc_from": "2026-12-17T14:12:00Z",
        "utc_to": "2026-12-17T14:14:00Z"
       },
@@ -14894,7 +17176,16 @@
        "to": "2026-12-17T14:18:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650589,
+         "to_block": 26650599
+        },
+        "monad": {
+         "from_block": 131604722,
+         "to_block": 131605119
+        }
+       },
        "utc_from": "2026-12-17T14:16:00Z",
        "utc_to": "2026-12-17T14:18:00Z"
       },
@@ -14903,7 +17194,16 @@
        "to": "2026-12-17T14:29:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650644,
+         "to_block": 26650654
+        },
+        "monad": {
+         "from_block": 131606904,
+         "to_block": 131607301
+        }
+       },
        "utc_from": "2026-12-17T14:27:00Z",
        "utc_to": "2026-12-17T14:29:00Z"
       },
@@ -14912,7 +17212,16 @@
        "to": "2026-12-17T14:37:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650684,
+         "to_block": 26650694
+        },
+        "monad": {
+         "from_block": 131608491,
+         "to_block": 131608888
+        }
+       },
        "utc_from": "2026-12-17T14:35:00Z",
        "utc_to": "2026-12-17T14:37:00Z"
       },
@@ -14921,7 +17230,16 @@
        "to": "2026-12-17T14:50:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650749,
+         "to_block": 26650759
+        },
+        "monad": {
+         "from_block": 131611070,
+         "to_block": 131611467
+        }
+       },
        "utc_from": "2026-12-17T14:48:00Z",
        "utc_to": "2026-12-17T14:50:00Z"
       },
@@ -14930,7 +17248,16 @@
        "to": "2026-12-17T15:12:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650858,
+         "to_block": 26650868
+        },
+        "monad": {
+         "from_block": 131615434,
+         "to_block": 131615831
+        }
+       },
        "utc_from": "2026-12-17T15:10:00Z",
        "utc_to": "2026-12-17T15:12:00Z"
       },
@@ -14939,7 +17266,16 @@
        "to": "2026-12-17T15:24:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650918,
+         "to_block": 26650928
+        },
+        "monad": {
+         "from_block": 131617815,
+         "to_block": 131618212
+        }
+       },
        "utc_from": "2026-12-17T15:22:00Z",
        "utc_to": "2026-12-17T15:24:00Z"
       },
@@ -14948,7 +17284,16 @@
        "to": "2026-12-17T15:32:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650958,
+         "to_block": 26650968
+        },
+        "monad": {
+         "from_block": 131619402,
+         "to_block": 131619799
+        }
+       },
        "utc_from": "2026-12-17T15:30:00Z",
        "utc_to": "2026-12-17T15:32:00Z"
       },
@@ -14957,7 +17302,16 @@
        "to": "2026-12-17T15:34:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26650968,
+         "to_block": 26650978
+        },
+        "monad": {
+         "from_block": 131619799,
+         "to_block": 131620195
+        }
+       },
        "utc_from": "2026-12-17T15:32:00Z",
        "utc_to": "2026-12-17T15:34:00Z"
       },
@@ -14966,7 +17320,16 @@
        "to": "2026-12-17T15:54:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651067,
+         "to_block": 26651077
+        },
+        "monad": {
+         "from_block": 131623766,
+         "to_block": 131624163
+        }
+       },
        "utc_from": "2026-12-17T15:52:00Z",
        "utc_to": "2026-12-17T15:54:00Z"
       },
@@ -14975,7 +17338,16 @@
        "to": "2026-12-17T16:00:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651097,
+         "to_block": 26651107
+        },
+        "monad": {
+         "from_block": 131624956,
+         "to_block": 131625353
+        }
+       },
        "utc_from": "2026-12-17T15:58:00Z",
        "utc_to": "2026-12-17T16:00:00Z"
       },
@@ -14984,7 +17356,16 @@
        "to": "2026-12-17T16:15:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651167,
+         "to_block": 26651182
+        },
+        "monad": {
+         "from_block": 131627734,
+         "to_block": 131628329
+        }
+       },
        "utc_from": "2026-12-17T16:12:00Z",
        "utc_to": "2026-12-17T16:15:00Z"
       },
@@ -14993,7 +17374,16 @@
        "to": "2026-12-17T16:21:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651202,
+         "to_block": 26651212
+        },
+        "monad": {
+         "from_block": 131629122,
+         "to_block": 131629519
+        }
+       },
        "utc_from": "2026-12-17T16:19:00Z",
        "utc_to": "2026-12-17T16:21:00Z"
       },
@@ -15002,7 +17392,16 @@
        "to": "2026-12-17T16:24:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651217,
+         "to_block": 26651227
+        },
+        "monad": {
+         "from_block": 131629718,
+         "to_block": 131630114
+        }
+       },
        "utc_from": "2026-12-17T16:22:00Z",
        "utc_to": "2026-12-17T16:24:00Z"
       },
@@ -15011,7 +17410,16 @@
        "to": "2026-12-17T16:35:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651272,
+         "to_block": 26651282
+        },
+        "monad": {
+         "from_block": 131631900,
+         "to_block": 131632296
+        }
+       },
        "utc_from": "2026-12-17T16:33:00Z",
        "utc_to": "2026-12-17T16:35:00Z"
       },
@@ -15020,7 +17428,16 @@
        "to": "2026-12-17T16:57:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651376,
+         "to_block": 26651391
+        },
+        "monad": {
+         "from_block": 131636066,
+         "to_block": 131636661
+        }
+       },
        "utc_from": "2026-12-17T16:54:00Z",
        "utc_to": "2026-12-17T16:57:00Z"
       },
@@ -15029,7 +17446,16 @@
        "to": "2026-12-17T17:17:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651476,
+         "to_block": 26651491
+        },
+        "monad": {
+         "from_block": 131640033,
+         "to_block": 131640628
+        }
+       },
        "utc_from": "2026-12-17T17:14:00Z",
        "utc_to": "2026-12-17T17:17:00Z"
       },
@@ -15038,7 +17464,16 @@
        "to": "2026-12-17T17:24:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651516,
+         "to_block": 26651526
+        },
+        "monad": {
+         "from_block": 131641620,
+         "to_block": 131642017
+        }
+       },
        "utc_from": "2026-12-17T17:22:00Z",
        "utc_to": "2026-12-17T17:24:00Z"
       },
@@ -15047,7 +17482,16 @@
        "to": "2026-12-17T17:36:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651571,
+         "to_block": 26651586
+        },
+        "monad": {
+         "from_block": 131643802,
+         "to_block": 131644397
+        }
+       },
        "utc_from": "2026-12-17T17:33:00Z",
        "utc_to": "2026-12-17T17:36:00Z"
       },
@@ -15056,7 +17500,16 @@
        "to": "2026-12-17T17:38:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651586,
+         "to_block": 26651595
+        },
+        "monad": {
+         "from_block": 131644397,
+         "to_block": 131644794
+        }
+       },
        "utc_from": "2026-12-17T17:36:00Z",
        "utc_to": "2026-12-17T17:38:00Z"
       },
@@ -15065,7 +17518,16 @@
        "to": "2026-12-17T17:49:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651640,
+         "to_block": 26651650
+        },
+        "monad": {
+         "from_block": 131646579,
+         "to_block": 131646976
+        }
+       },
        "utc_from": "2026-12-17T17:47:00Z",
        "utc_to": "2026-12-17T17:49:00Z"
       },
@@ -15074,7 +17536,16 @@
        "to": "2026-12-17T17:57:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651675,
+         "to_block": 26651690
+        },
+        "monad": {
+         "from_block": 131647968,
+         "to_block": 131648563
+        }
+       },
        "utc_from": "2026-12-17T17:54:00Z",
        "utc_to": "2026-12-17T17:57:00Z"
       },
@@ -15083,7 +17554,16 @@
        "to": "2026-12-17T18:05:00Z",
        "gap_ms": 180000,
        "gap_s": 180.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651715,
+         "to_block": 26651730
+        },
+        "monad": {
+         "from_block": 131649555,
+         "to_block": 131650150
+        }
+       },
        "utc_from": "2026-12-17T18:02:00Z",
        "utc_to": "2026-12-17T18:05:00Z"
       },
@@ -15092,7 +17572,16 @@
        "to": "2026-12-17T18:17:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651780,
+         "to_block": 26651790
+        },
+        "monad": {
+         "from_block": 131652134,
+         "to_block": 131652531
+        }
+       },
        "utc_from": "2026-12-17T18:15:00Z",
        "utc_to": "2026-12-17T18:17:00Z"
       },
@@ -15101,7 +17590,16 @@
        "to": "2026-12-17T18:19:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651790,
+         "to_block": 26651800
+        },
+        "monad": {
+         "from_block": 131652531,
+         "to_block": 131652928
+        }
+       },
        "utc_from": "2026-12-17T18:17:00Z",
        "utc_to": "2026-12-17T18:19:00Z"
       },
@@ -15110,7 +17608,16 @@
        "to": "2026-12-17T18:23:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651810,
+         "to_block": 26651820
+        },
+        "monad": {
+         "from_block": 131653324,
+         "to_block": 131653721
+        }
+       },
        "utc_from": "2026-12-17T18:21:00Z",
        "utc_to": "2026-12-17T18:23:00Z"
       },
@@ -15119,7 +17626,16 @@
        "to": "2026-12-17T18:38:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651884,
+         "to_block": 26651894
+        },
+        "monad": {
+         "from_block": 131656300,
+         "to_block": 131656697
+        }
+       },
        "utc_from": "2026-12-17T18:36:00Z",
        "utc_to": "2026-12-17T18:38:00Z"
       },
@@ -15128,7 +17644,16 @@
        "to": "2026-12-17T18:43:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651909,
+         "to_block": 26651919
+        },
+        "monad": {
+         "from_block": 131657292,
+         "to_block": 131657689
+        }
+       },
        "utc_from": "2026-12-17T18:41:00Z",
        "utc_to": "2026-12-17T18:43:00Z"
       },
@@ -15137,7 +17662,16 @@
        "to": "2026-12-17T18:45:00Z",
        "gap_ms": 120000,
        "gap_s": 120.0,
-       "hypersync_blocks": {},
+       "hypersync_blocks": {
+        "ethereum": {
+         "from_block": 26651919,
+         "to_block": 26651929
+        },
+        "monad": {
+         "from_block": 131657689,
+         "to_block": 131658085
+        }
+       },
        "utc_from": "2026-12-17T18:43:00Z",
        "utc_to": "2026-12-17T18:45:00Z"
       }
@@ -18061,8 +20595,14 @@
   }
  },
  "notes_r3": [
-  "per-gap hypersync_blocks added to basis gaps (interpolated anchors, same block_at as build_manifest)",
+  "per-gap hypersync_blocks added to basis gaps (interpolated anchors, same block_at as build_manifest) [SUPERSEDED by notes_r4: WBTC blocks were empty in r3]",
   "idx_composites.per_ticker gap lists added",
   "SYRUPUSDC basis stop_window re-derived: 2026-12-15T23:51Z -> 2026-12-18T23:45Z resume"
+ ],
+ "notes_r4": [
+  "WBTC basis gaps (281): hypersync_blocks filled from manifest anchors via same linear block_at interpolation as CBBTC/SYRUPUSDC (ethereum+monad; approx, pad if exact bounds needed); WBTC is NOT in pool_legs and has no onchain-backfill asset, so these blocks are informational only - basis WBTC gaps are NOT backfillable by backfill-manifest-1218.sh",
+  "idx_composites WBTC/{BTC,ETH,EUR,USDC,USDT}: native leg WBTC/USD absent from tdwap.tickers and pool_legs (not stored/composed on read); gaps=[] replaced with unverifiable note - inherited-gap claim withdrawn",
+  "basis description SYRUPUSDC stop text updated to re-derived stop_window (resume 2026-12-18T23:45Z)",
+  "r3 claim '389/389 gaps with blocks' corrected: 389 basis gaps = CBBTC 9 + SYRUPUSDC 99 (incl stop_window counted in gaps_over_65s=98+stop) + WBTC 281; blocks now present on all, WBTC blocks informational (see above)"
  ]
 }
