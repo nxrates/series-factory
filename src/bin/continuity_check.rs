@@ -636,7 +636,7 @@ mod tests {
         let r = check(
             &root, id, Some(d), Some(d), 60_000, 60_000,
             Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 8.0, step_ms: 60_000, sigma: None, edge_tol_ms: 60_000 }),
-            10, 100,
+            10, 100, &[],
         ).unwrap();
         assert_eq!(r["duplicate_ts"], 0);
         assert_eq!(r["out_of_order"], 0);
@@ -693,7 +693,7 @@ mod tests {
         let r = check(
             &root, bad, Some(d), Some(d), 60_000, 60_000,
             Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 8.0, step_ms: 10_000, sigma: Some(1e-4), edge_tol_ms: 60_000 }),
-            5, 100,
+            5, 100, &[],
         ).unwrap();
         assert!(r["duplicate_ts"].as_u64().unwrap() >= 1, "{r}");
         assert!(r["out_of_order"].as_u64().unwrap() >= 1, "{r}");
