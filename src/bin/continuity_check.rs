@@ -661,9 +661,11 @@ mod tests {
         write_day(&root, bad, day, &rows);
         write_day(&root, ref_id, day, &refs);
         let d: NaiveDate = day.parse().unwrap();
+        // Explicit sigma: the flat reference yields no derived sigma (now treated
+        // as ref_sigma_missing, which would mask the jump assertion below).
         let r = check(
             &root, bad, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 8.0, step_ms: 10_000, sigma: None }),
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 8.0, step_ms: 10_000, sigma: Some(1e-4) }),
             5, 100,
         ).unwrap();
         assert!(r["duplicate_ts"].as_u64().unwrap() >= 1, "{r}");
