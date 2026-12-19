@@ -321,7 +321,7 @@ fn check(
 ) -> Result<serde_json::Value> {
     let (rows, mut missing_shards) = load_rows(data_root, id, from, to)?;
     let allowed_missing_shards: Vec<String> = missing_shards.iter().filter(|d| allow_days.iter().any(|a| a == *d)).cloned().collect();
-    missing_shards.retain(|d| !allow_days.iter().any(|a| a == *d));
+    missing_shards.retain(|d| !allow_days.iter().any(|a| a == d));
     let (range_start, range_end) = day_bounds(from, to);
     let mut dups = 0u64;
     let mut ooo = 0u64;
