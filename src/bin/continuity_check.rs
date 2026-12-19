@@ -6,12 +6,16 @@
 //!     `--curve-only-ticker` / `--curve-all` Curve-only legs), including the
 //!     leading/trailing edge to the requested range;
 //!   * no run of identical `(mid, bid, ask)` spanning >= `--flat-min-ms` (60 s)
-//!     unless a row of the run is flagged `FLAG_HEARTBEAT_SENTINEL`
-//!     (a liveness heartbeat, not a flat-filled stale price);
+//!     unless EVERY row after the first carries `FLAG_HEARTBEAT_SENTINEL`
+//!     (a liveness heartbeat from fresh legs, not a stale flat fill; a single
+//!     legacy sentinel flag does not excuse the run);
 //!   * no return jump > `K * sigma * sqrt(t)` versus a reference `.idx` series
 //!     (`--ref-ticker-id` / `--ref-map`), over `--jump-step-ms` (60 s) windows.
 //!     `sigma` is the reference series' realized daily volatility in log units
 //!     (RMS of window returns scaled by `dt_days`), or `--jump-sigma`.
+//!     `--jump-step-ms 0` (every consecutive row) requires `--jump-sigma`.
+//!     A missing/empty/late reference (ref_missing > 0 or missing ref shards)
+//!     fails the check — it never silently passes.
 //!
 //! Exit 0 clean, 1 violations. Read-only; safe on a live root copy.
 //!
@@ -74,7 +78,7 @@ struct Args {
     /// (or depeg) is far beyond 10 sigma.
     #[arg(long, default_value_t = 10.0)]
     jump_k: f64,
-    /// Window (ms) of the jump returns. 0 = every consecutive row.
+    /// Window (ms) of the jump returns. 0 = every consecutive row (requires --jump-sigma).
     #[arg(long, default_value_t = 60_000)]
     jump_step_ms: u64,
     /// Override reference volatility sigma (log units per sqrt(day)).
@@ -162,14 +166,12 @@ fn load_rows(
 }
 
 /// Mid at the last row with `ts <= t` (reference series must be ascending).
+/// `None` before the first row: a late/missing reference must surface as
+/// ref_missing, never silently carry its first value backwards.
 fn mid_at(rows: &[Row], t: i64) -> Option<f64> {
-    if rows.is_empty() {
-        return None;
-    }
     let i = rows.partition_point(|r| r.ts <= t);
-    // Before the first row carry the first value (a few ms at the range edge);
-    // a missing reference still has no mid only when the series is empty.
-    Some(rows[i.saturating_sub(1)].mid)
+    if i == 0 { return None; }
+    Some(rows[i - 1].mid)
 }
 
 fn sigma_from_reference(rows: &[Row], step_ms: u64, start: i64, end: i64) -> Option<f64> {
@@ -202,10 +204,20 @@ fn jump_check(
     max_examples: usize,
 ) -> serde_json::Value {
     let step = if cfg.step_ms == 0 { 1000 } else { cfg.step_ms as i64 };
+    // --jump-step-ms 0 without an explicit sigma is rejected by main(); defensively
+    // here too: sigma_from_reference returns None for step 0, and a 0 threshold
+    // would flag every nonzero move. Treat missing sigma as all-ref_missing.
     let sigma = cfg
         .sigma
         .or_else(|| sigma_from_reference(ref_rows, cfg.step_ms, range_start, range_end))
         .unwrap_or(0.0);
+    if sigma <= 0.0 || !sigma.is_finite() {
+        return serde_json::json!({
+            "ref_ticker_id": cfg.ref_id, "step_ms": step, "k": cfg.k,
+            "sigma_daily": sigma, "jumps_over_k": 0, "max_excess_bps": 0.0,
+            "ref_missing": 1, "ref_sigma_missing": true, "examples": [],
+        });
+    }
     let mut jumps = 0u64;
     let mut max_excess_bps = 0.0f64;
     let mut examples = vec![];
@@ -227,15 +239,16 @@ fn jump_check(
     };
     let mut t_prev = t0;
     let mut c_prev = mid_at(rows, t_prev);
+    // Cursor over in-range rows for step-0 mode: index advances monotonically,
+    // giving O(n log n) total (one partition_point + linear scan) instead of O(n^2).
+    let mut cursor = rows.partition_point(|r| r.ts < range_start);
     loop {
         let t = if cfg.step_ms == 0 {
-            // every consecutive row: next distinct ts after t_prev
-            match rows
-                .iter()
-                .find(|r| r.ts > t_prev && r.ts >= range_start && r.ts < range_end)
-            {
-                Some(r) => r.ts,
-                None => break,
+            // every consecutive row: advance cursor to next distinct ts after t_prev
+            while cursor < rows.len() && rows[cursor].ts <= t_prev { cursor += 1; }
+            match rows.get(cursor) {
+                Some(r) if r.ts < range_end => r.ts,
+                _ => break,
             }
         } else if t_prev + step <= t1 {
             t_prev + step
@@ -355,10 +368,11 @@ fn check(
         if j - i >= 2 {
             let span = rows[j - 1].ts - rows[i].ts;
             if span >= flat_min {
-                // A sentinel-flagged row marks the run as a deliberate heartbeat
-                // (quiet live ticker or backfill heartbeat), never a stale fill.
-                let any_hb = rows[i..j].iter().any(Row::heartbeat);
-                if any_hb {
+                // Excused ONLY if every row after the first is sentinel-flagged
+                // (fresh-leg heartbeat). A single legacy/sentinel flag inside a
+                // stale held-price run must not excuse it.
+                let all_hb = rows[i + 1..j].iter().all(Row::heartbeat);
+                if all_hb && j - i >= 2 {
                     heartbeat_flat_runs += 1;
                 } else {
                     flat_runs += 1;
@@ -375,18 +389,15 @@ fn check(
         }
         i = j;
     }
+    let mut ref_missing_shards: Vec<String> = vec![];
     let jump_val = match jump {
         Some(cfg) => {
-            let ref_rows = if cfg.ref_root.as_path() == data_root {
-                // avoid a second read when the reference is the checked ticker itself
-                if cfg.ref_id == id {
-                    rows.clone()
-                } else {
-                    load_rows(&cfg.ref_root, cfg.ref_id, from, to)?.0
-                }
+            let (ref_rows, ref_missing) = if cfg.ref_root.as_path() == data_root && cfg.ref_id == id {
+                (rows.clone(), vec![])
             } else {
-                load_rows(&cfg.ref_root, cfg.ref_id, from, to)?.0
+                load_rows(&cfg.ref_root, cfg.ref_id, from, to)?
             };
+            ref_missing_shards = ref_missing;
             let rs = range_start.unwrap_or_else(|| rows.first().map(|r| r.ts).unwrap_or(0));
             let re = range_end.unwrap_or_else(|| rows.last().map(|r| r.ts + 1).unwrap_or(0));
             let mut v = jump_check(&rows, &ref_rows, cfg, rs, re, max_examples);
@@ -396,11 +407,18 @@ fn check(
         None => serde_json::Value::Null,
     };
     let jumps = jump_val["jumps_over_k"].as_u64().unwrap_or(0);
-    let ok = dups == 0
+    let ref_missing = jump_val["ref_missing"].as_u64().unwrap_or(0)
+        + jump_val["ref_sigma_missing"].as_bool().unwrap_or(false) as u64
+        + ref_missing_shards.len() as u64;
+    let range_complete = from.is_some() && to.is_some();
+    let ok = !rows.is_empty()
+        && range_complete
+        && dups == 0
         && ooo == 0
         && gap_count == 0
         && flat_runs == 0
         && jumps == 0
+        && ref_missing == 0
         && missing_shards.is_empty();
     Ok(serde_json::json!({
         "ticker_id": id,
@@ -409,6 +427,8 @@ fn check(
         "first_ts_ms": rows.first().map(|r| r.ts),
         "last_ts_ms": rows.last().map(|r| r.ts),
         "missing_shards": missing_shards,
+        "ref_missing_shards": ref_missing_shards, "ref_missing": ref_missing,
+        "range_complete": from.is_some() && to.is_some(),
         "duplicate_ts": dups, "duplicate_examples": dup_examples,
         "out_of_order": ooo, "out_of_order_examples": ooo_examples,
         "gaps_over_max": gap_count, "max_gap_ms": max_gap_seen,
@@ -460,6 +480,17 @@ fn main() -> Result<()> {
     }
     if a.max_gap_ms <= 0 || a.flat_min_ms <= 0 || a.jump_k <= 0.0 {
         bail!("--max-gap-ms, --flat-min-ms and --jump-k must be positive");
+    }
+    if a.from.is_none() || a.to.is_none() {
+        bail!("--from and --to are both required (an unbounded/absent series must not pass)");
+    }
+    if a.jump_step_ms == 0 && a.jump_sigma.is_none() {
+        bail!("--jump-step-ms 0 requires --jump-sigma (step-0 sigma cannot be derived from a stepped reference)");
+    }
+    if let Some(sg) = a.jump_sigma {
+        if !(sg > 0.0) || !sg.is_finite() {
+            bail!("--jump-sigma must be positive and finite");
+        }
     }
     let map = match &a.ref_map {
         Some(p) => parse_ref_map(p)?,
@@ -679,5 +710,127 @@ mod tests {
         assert_eq!(m.get(&3), Some(&None));
         assert_eq!(m.get(&5), Some(&Some(6)));
         std::fs::remove_file(&p).ok();
+    }
+    #[test]
+    fn empty_or_absent_series_without_range_fails() {
+        let root = tmp("absent");
+        let d: NaiveDate = "2026-12-04".parse().unwrap();
+        // absent ticker, unbounded range
+        let r = check(&root, 999, None, None, 60_000, 60_000, None, 5, 100).unwrap();
+        assert_eq!(r["ok"], false, "{r}");
+        // absent ticker, from-only
+        let r = check(&root, 999, Some(d), None, 60_000, 60_000, None, 5, 100).unwrap();
+        assert_eq!(r["ok"], false, "{r}");
+        // absent ticker, complete range -> missing shards / empty
+        let r = check(&root, 999, Some(d), Some(d), 60_000, 60_000, None, 5, 100).unwrap();
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(!r["missing_shards"].as_array().unwrap().is_empty(), "{r}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn late_or_empty_reference_fails_ref_missing() {
+        // Checked series covers the day; ref starts 1 h late (and empty variant).
+        let root = tmp("lateref");
+        let (id, ref_id) = (71u64, 72u64);
+        let day = "2026-12-05";
+        let d0 = day_start_ms(day.parse().unwrap());
+        let mut rows = vec![]; let mut refs = vec![];
+        let mut t = d0;
+        while t < d0 + MS_PER_DAY {
+            rows.push(rec(id, t, 1.0 + (t / 60_000 % 97) as f64 * 1e-5, 0));
+            if t >= d0 + 3_600_000 { refs.push(rec(ref_id, t, 100.0, 0)); }
+            t += 60_000;
+        }
+        write_day(&root, id, day, &rows);
+        write_day(&root, ref_id, day, &refs);
+        let d: NaiveDate = day.parse().unwrap();
+        let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01) }), 5, 100).unwrap();
+        assert!(r["ref_missing"].as_u64().unwrap() > 0, "late ref must count ref_missing: {r}");
+        assert_eq!(r["ok"], false, "{r}");
+
+        // Empty reference: no rows at all -> ref_missing>0, ok=false (was ok=true).
+        let root2 = tmp("emptyref");
+        write_day(&root2, id, day, &rows);
+        let r2 = check(&root2, id, Some(d), Some(d), 60_000, 60_000,
+            Some(&JumpCfg { ref_root: root2.clone(), ref_id: 4242, k: 10.0, step_ms: 60_000, sigma: Some(0.01) }), 5, 100).unwrap();
+        assert!(r2["ref_missing"].as_u64().unwrap() > 0, "{r2}");
+        assert_eq!(r2["ok"], false, "{r2}");
+        std::fs::remove_dir_all(&root).ok(); std::fs::remove_dir_all(&root2).ok();
+    }
+
+    #[test]
+    fn ref_missing_shards_fail_ok() {
+        let root = tmp("refshards");
+        let (id, ref_id) = (73u64, 74u64);
+        let d0 = day_start_ms("2026-12-06".parse().unwrap());
+        let mut rows = vec![]; let mut refs = vec![];
+        let mut t = d0;
+        while t < d0 + MS_PER_DAY {
+            rows.push(rec(id, t, 1.0 + (t / 60_000 % 89) as f64 * 1e-5, 0));
+            refs.push(rec(ref_id, t, 100.0, 0));
+            t += 60_000;
+        }
+        write_day(&root, id, "2026-12-06", &rows);
+        write_day(&root, ref_id, "2026-12-06", &refs);
+        rows.clear(); // day2: checked present, ref absent
+        let d1 = d0 + MS_PER_DAY;
+        let mut t = d1;
+        while t < d1 + MS_PER_DAY { rows.push(rec(id, t, 1.0, 0)); t += 60_000; }
+        write_day(&root, id, "2026-12-07", &rows);
+        let from: NaiveDate = "2026-12-06".parse().unwrap();
+        let to: NaiveDate = "2026-12-07".parse().unwrap();
+        let r = check(&root, id, Some(from), Some(to), 60_000, 60_000,
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01) }), 5, 100).unwrap();
+        assert_eq!(r["ref_missing_shards"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["ok"], false, "{r}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn single_sentinel_flag_does_not_excuse_stale_flat_run() {
+        let root = tmp("staleflat");
+        let id = 75u64;
+        let d0 = day_start_ms("2026-12-08".parse().unwrap());
+        let mut rows = vec![];
+        for k in 0..20i64 {
+            // one flagged row in the middle of a 19-min identical run
+            let flags = if k == 10 { FLAG_HEARTBEAT_SENTINEL } else { 0 };
+            rows.push(rec(id, d0 + k * 60_000, 1.0, flags));
+        }
+        let mut t = d0 + 20 * 60_000;
+        while t < d0 + MS_PER_DAY { rows.push(rec(id, t, 1.0 + (t / 60_000) as f64 * 1e-5, 0)); t += 60_000; }
+        write_day(&root, id, "2026-12-08", &rows);
+        let d: NaiveDate = "2026-12-08".parse().unwrap();
+        let r = check(&root, id, Some(d), Some(d), 60_000, 60_000, None, 5, 100).unwrap();
+        assert!(r["flat_fill_runs"].as_u64().unwrap() >= 1, "single flag must not excuse stale run: {r}");
+        assert_eq!(r["ok"], false, "{r}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn jump_step_zero_without_sigma_is_ref_missing_not_zero_threshold() {
+        let root = tmp("step0");
+        let (id, ref_id) = (76u64, 77u64);
+        let d0 = day_start_ms("2026-12-09".parse().unwrap());
+        let mut rows = vec![]; let mut refs = vec![];
+        for k in 0..10i64 {
+            rows.push(rec(id, d0 + k * 60_000, 1.0 + k as f64 * 0.01, 0)); // 100bp/step moves
+            refs.push(rec(ref_id, d0 + k * 60_000, 100.0, 0));
+        }
+        write_day(&root, id, "2026-12-09", &rows);
+        write_day(&root, ref_id, "2026-12-09", &refs);
+        let d: NaiveDate = "2026-12-09".parse().unwrap();
+        // sigma None + step 0: main() rejects; check() must fail (ref_sigma_missing), not flag every move / pass.
+        let r = check(&root, id, Some(d), Some(d), 3_600_000, 3_600_000,
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: None }), 5, 100).unwrap();
+        assert_eq!(r["jump"]["ref_sigma_missing"], true, "{r}");
+        assert_eq!(r["ok"], false, "{r}");
+        // step 0 WITH sigma: consecutive-row cursor path runs (O(n log n)) and completes fast.
+        let r = check(&root, id, Some(d), Some(d), 3_600_000, 3_600_000,
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: Some(0.001) }), 5, 100).unwrap();
+        assert!(r["jump"]["ref_missing"].as_u64().unwrap() == 0, "{r}");
+        std::fs::remove_dir_all(&root).ok();
     }
 }

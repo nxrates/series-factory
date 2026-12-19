@@ -377,6 +377,8 @@ fn run_grid(
         dropped_pct: vec![0.0; legs.len()],
     };
     let (mut held, mut dropped, mut total) = (vec![0u64; legs.len()], vec![0u64; legs.len()], 0u64);
+    // Oldest kept-leg event age at the current tick (ms); sentinel gating below.
+    let mut kept_max_age_ms: u64 = u64::MAX;
     let start = from_ms.saturating_sub(p.warmup_ms + p.twap_ms) / 1000 * 1000;
     let mut cur = vec![0usize; legs.len()];
     let mut last: Vec<Option<(f64, f64)>> = vec![None; legs.len()];
@@ -426,6 +428,17 @@ fn run_grid(
             }
         }
         let c = composite(&views, p.max_age_ms, p.max_dev_bps, p.min_depth);
+        kept_max_age_ms = match &c {
+            Some(c) => {
+                // kept legs only: oldest event age among kept
+                let mut m = 0u64;
+                for (i, l) in legs.iter().enumerate() {
+                    if c.kept.contains(&l.id) { m = m.max(t - last_ts[i]); }
+                }
+                m
+            }
+            None => u64::MAX,
+        };
         let green = c.as_ref().is_some_and(|c| {
             let enough = c.active >= p.min_legs
                 && c.kept.iter().any(|id| {
@@ -464,8 +477,10 @@ fn run_grid(
                     c.total.saturating_sub(c.active).min(255) as u8,
                 );
                 // An unchanged mid on the heartbeat tick is the backfill's liveness
-                // sentinel: flag it so continuity-check can tell it from a stale flat fill.
-                let beat = last_mid == Some(c.mid);
+                // sentinel ONLY while every kept leg is fresh (event age <= max_age_ms):
+                // a held price from a stale leg is a flat fill, not liveness, and must
+                // NOT carry the sentinel (continuity-check excuses sentinel runs).
+                let beat = last_mid == Some(c.mid) && kept_max_age_ms <= p.max_age_ms;
                 idx.flags = FLAG_HISTORICAL_BACKFILL
                     | FLAG_NO_BOOK
                     | FLAG_CONF_ACTIVE
@@ -1557,21 +1572,36 @@ mod tests {
     #[test]
     fn flat_market_heartbeats_every_5s_and_reports_held_price() {
         let (_, day0) = day();
+        // Fresh events every 60 s keep legs fresh (age <= max_age after warmup
+        // roll-in): unchanged mid on the heartbeat tick IS sentinel-flagged.
+        let ev: Vec<(u64, f64, f64)> = (0..=(MS_PER_DAY as u64 / 60_000))
+            .map(|k| (day0.saturating_sub(600_000) + k * 60_000, 1.0, 1e6)).collect();
+        let flat = vec![Leg { id: "a".into(), v4: false, hooked: false, quote_sym: "USDC".into(), ev }];
+        let mut p = params();
+        p.hold_cap_ms = 48 * 3_600_000;
+        p.max_age_ms = 120_000; // leg events stay <=120 s old at any tick
+        let (r, st) = grid(&flat, &p, day0);
+        assert!(r.len() > 1 && r.windows(2).all(|w| w[1].0 - w[0].0 == HEARTBEAT_MS));
+        assert!(r[1..].iter().all(|x| x.1.index.flags & FLAG_HEARTBEAT_SENTINEL != 0));
+        assert_eq!(r[0].1.index.flags & FLAG_HEARTBEAT_SENTINEL, 0);
+        assert!(st.held_pct[0] <= 0.1 && st.dropped_pct[0] == 0.0, "fresh legs must not report held: {st:?}");
+    }
+
+    #[test]
+    fn stale_held_price_is_not_heartbeat_flagged() {
+        let (_, day0) = day();
+        // Only swap is 1 h before day0, held up to 48 h: legs stale the whole day,
+        // so repeated mids must NOT carry the sentinel (continuity-check would excuse them).
         let flat = vec![Leg {
-            id: "a".into(),
-            v4: false,
-            hooked: false,
-                quote_sym: "USDC".into(),
+            id: "a".into(), v4: false, hooked: false, quote_sym: "USDC".into(),
             ev: vec![(day0 - 3_600_000, 1.0, 1e6)],
         }];
         let mut p = params();
         p.hold_cap_ms = 48 * 3_600_000;
         let (r, st) = grid(&flat, &p, day0);
-        assert!(r.windows(2).all(|w| w[1].0 - w[0].0 == HEARTBEAT_MS));
-        assert_eq!(r.len(), MS_PER_DAY as usize / 5000);
-        assert!(r[1..].iter().all(|x| x.1.index.flags & FLAG_HEARTBEAT_SENTINEL != 0));
-        assert_eq!(r[0].1.index.flags & FLAG_HEARTBEAT_SENTINEL, 0);
-        // the only swap is 1 h old: the price is held (older than max_age) for the whole day.
+        assert!(r.len() > 1);
+        assert!(r.iter().all(|x| x.1.index.flags & FLAG_HEARTBEAT_SENTINEL == 0),
+            "stale held price must never be sentinel-flagged");
         assert!(st.held_pct[0] > 99.9 && st.dropped_pct[0] == 0.0);
     }
 

@@ -174,3 +174,71 @@ fn cli_ref_map_skips_missing_refs() {
     let _m: BTreeMap<u64, Option<u64>> = BTreeMap::new();
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn cli_absent_series_without_range_exits_nonzero() {
+    let root = tmp("absent");
+    let (code, _out) = run(&[
+        "--data-root", root.to_str().unwrap(),
+        "--ticker-id", "424242", "--json",
+    ]);
+    assert_ne!(code, 0, "absent series without range must exit nonzero");
+    let (code, out) = run(&[
+        "--data-root", root.to_str().unwrap(),
+        "--ticker-id", "424242",
+        "--from", "2026-12-01", "--to", "2026-12-01", "--json",
+    ]);
+    assert_eq!(code, 1, "out={out}");
+    assert!(out.contains("\"ok\": false"), "out={out}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn cli_jump_step_zero_without_sigma_rejected() {
+    let (root, id, ref_id) = good_root();
+    let (code, out) = run(&[
+        "--data-root", root.to_str().unwrap(),
+        "--ticker-id", &id.to_string(),
+        "--from", "2026-12-01", "--to", "2026-12-01",
+        "--ref-ticker-id", &ref_id.to_string(),
+        "--jump-step-ms", "0", "--json",
+    ]);
+    assert_ne!(code, 0, "step-0 without sigma must be rejected, out={out}");
+    let (code, out) = run(&[
+        "--data-root", root.to_str().unwrap(),
+        "--ticker-id", &id.to_string(),
+        "--from", "2026-12-01", "--to", "2026-12-01",
+        "--ref-ticker-id", &ref_id.to_string(),
+        "--jump-step-ms", "0", "--jump-sigma", "0.01", "--json",
+    ]);
+    assert_eq!(code, 0, "step-0 with sigma must run, out={out}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn cli_late_reference_exits_one() {
+    let root = tmp("lateref");
+    let (id, ref_id) = (931u64, 932u64);
+    let day = "2026-12-03";
+    let d0 = day_start_ms(day.parse().unwrap());
+    let mut rows = vec![]; let mut refs = vec![];
+    let mut t = d0;
+    while t < d0 + MS_PER_DAY {
+        rows.push(rec(id, t, 1.0 + (t / 60_000 % 97) as f64 * 1e-5, 0));
+        if t >= d0 + 3_600_000 { refs.push(rec(ref_id, t, 100.0, 0)); }
+        t += 60_000;
+    }
+    write_day(&root, id, day, &rows);
+    write_day(&root, ref_id, day, &refs);
+    let (code, out) = run(&[
+        "--data-root", root.to_str().unwrap(),
+        "--ticker-id", &id.to_string(),
+        "--from", "2026-12-03", "--to", "2026-12-03",
+        "--ref-ticker-id", &ref_id.to_string(),
+        "--jump-sigma", "0.01", "--json",
+    ]);
+    assert_eq!(code, 1, "out={out}");
+    assert!(out.contains("\"ref_missing\":"), "out={out}");
+    assert!(out.contains("\"ok\": false"), "out={out}");
+    std::fs::remove_dir_all(&root).ok();
+}

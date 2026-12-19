@@ -27,7 +27,7 @@ Proxy top-up (owner): webshare >=250 GB plan (entry 1 TB fine); decodo 500 GB. P
 ## Backfill execution order
 1. Top up proxies (owner) OR confirm direct routes; HyperSync itself needs 0 proxy.
 2. Dry-run per asset (scripts/backfill-manifest-1218.sh --dry-run): record rows/day.
-3. Real run to staging (--to 2026-12-17), merge-idx-gapfill --commit per ticker, continuity-check.
+3. Real run: scripts/backfill-manifest-1218.sh --commit (resolves real ticker IDs from dry-run JSON, never ID=0; stages -> continuity-check staging -> merge-idx-gapfill --commit prod-wins -> continuity-check prod; aborts on any check failure).
 4. Recompute derived: s10-from-idx + merge-idx (TDWAP) over filled ranges (backfill-all pipeline steps).
 5. 12-18 tail: handled by live collectors once restarted; do not backfill today.
 6. ref_idx_200ms 6 stopped feeds: regenerate from repaired .idx via /v1/idx path (not HyperSync).
