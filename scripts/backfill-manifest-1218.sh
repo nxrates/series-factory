@@ -7,8 +7,8 @@
 # Ticker IDs are RESOLVED from the onchain-backfill dry-run JSON ("ticker_id"), never
 # placeholder 0. The range bounds (--from/--to) are required in commit mode.
 #
-# --commit REQUIRES --ref-map <file> (ticker_id=ref_id lines, or asset=ref_id via
-# --ref-map-asset; "-" = explicitly no reference, not allowed in commit mode).
+# --commit REQUIRES --ref-map <file> (ticker_id=ref_id or asset=ref_id lines;
+# "-" = explicitly no reference, not allowed in commit mode).
 # Every asset in --commit mode must have a nonzero reference; the script fails
 # closed if the reference is missing, if continuity-check emits jump:null, or if
 # ref_missing/ref_missing_shards > 0. A single global --ref-ticker-id is rejected
@@ -23,17 +23,20 @@
 #   HYPERSYNC_API_KEY=... scripts/backfill-manifest-1218.sh \
 #     --config /path/config.yml --out-root /staging/bf1218 --data-root /data \
 #     --from 2026-12-01 --to 2026-12-17 --commit [--assets GHO,AUSD,...] \
-#     --ref-map refmap.txt [--curve-only-ticker <id>]
+#     --ref-map refmap.txt [--curve-only-ticker <id>]... (repeatable; curve-only
+#     assets CRVUSD/USDTB/USDAT — pass each resolved id; see GAP-MANIFEST
+#     families.pool_legs.assets curve_only flags. Only USDAT shows 60-300s gaps
+#     in the audit, but all three get the 300s allowance when listed.)
 # Commit flow per asset: onchain-backfill -> continuity-check (staging) ->
 # merge-idx-gapfill --commit -> continuity-check (prod). Any check failure aborts (set -e).
 set -euo pipefail
-CONFIG=""; OUT=""; DATA=""; FROM=""; TO=""; DRY=1; COMMIT=0; REF_ID=""; REF_MAP=""; CURVE_ID=""
+CONFIG=""; OUT=""; DATA=""; FROM=""; TO=""; DRY=1; COMMIT=0; REF_ID=""; REF_MAP=""; CURVE_IDS=()
 ASSETS="GHO,AUSD,CBBTC,CRVUSD,USDTB,WEETH,FRXUSD,WSTETH,OUSD,SYRUPUSDC,MUSD,USDAT,DOLA"
 while [[ $# -gt 0 ]]; do case "$1" in
   --config) CONFIG="$2"; shift 2;; --out-root) OUT="$2"; shift 2;; --data-root) DATA="$2"; shift 2;;
   --from) FROM="$2"; shift 2;; --to) TO="$2"; shift 2;;
   --ref-ticker-id) REF_ID="$2"; shift 2;; --ref-map) REF_MAP="$2"; shift 2;;
-  --curve-only-ticker) CURVE_ID="$2"; shift 2;;
+  --curve-only-ticker) CURVE_IDS+=("$2"); shift 2;;
   --dry-run) DRY=1; shift;; --commit) COMMIT=1; DRY=0; shift;;
   --assets) ASSETS="$2"; shift 2;; *) echo "unknown arg $1" >&2; exit 2;; esac; done
 [[ -n "$CONFIG" && -n "$OUT" ]] || { echo "--config and --out-root required" >&2; exit 2; }
@@ -63,7 +66,7 @@ ref_for_id() { # ticker_id -> ref_id from --ref-map ("-" or missing = empty); as
 }
 check_series() { # root id ref_id [allow-days-file]
   local extra=(--ref-ticker-id "$3" --ref-root "$DATA")
-  [[ -n "$CURVE_ID" ]] && extra+=(--curve-only-ticker "$CURVE_ID")
+  for cid in "${CURVE_IDS[@]}"; do extra+=(--curve-only-ticker "$cid"); done
   [[ -n "${4:-}" ]] && extra+=(--allow-days "$4")
   continuity-check --data-root "$1" --ticker-id "$2" --from "$FROM" --to "$TO" "${extra[@]}" --json
 }
@@ -80,6 +83,8 @@ assert int(j.get("jumps_over_k",0) or 0)==0, f"{label} {asset}: jumps_over_k={j.
 assert r.get("ok") is True, f"{label} {asset}: ok != true: {json.dumps(r)[:800]}"
 PY
 }
+TMPD=$(mktemp -d "${TMPDIR:-/tmp}/backfill1218.XXXXXX")
+trap 'rm -rf "$TMPD"' EXIT
 IFS=',' read -ra LIST <<< "$ASSETS"
 for A in "${LIST[@]}"; do
   echo "== $A $FROM..$TO dry=$DRY commit=$COMMIT"
@@ -101,10 +106,10 @@ d=json.load(open(sys.argv[1]))
 open(sys.argv[2],"w").write("\n".join(d.get("skipped_days",[])) + ("\n" if d.get("skipped_days") else ""))
 PY
   echo "   continuity-check staging $A ($ID)"
-  check_series "$OUT" "$ID" "$REF" "$ALLOW" > "/tmp/continuity-${A}-staging.json"
-  assert_jump_ok "/tmp/continuity-${A}-staging.json" "$A" staging || { echo "staging check FAILED for $A" >&2; cat "/tmp/continuity-${A}-staging.json" >&2; exit 1; }
+  check_series "$OUT" "$ID" "$REF" "$ALLOW" > "$TMPD/continuity-${A}-staging.json"
+  assert_jump_ok "$TMPD/continuity-${A}-staging.json" "$A" staging || { echo "staging check FAILED for $A" >&2; cat "$TMPD/continuity-${A}-staging.json" >&2; exit 1; }
   merge-idx-gapfill --data-root "$DATA" --staging-root "$OUT" --ticker-id "$ID" --from "$FROM" --to "$TO" --commit
   echo "   continuity-check prod $A ($ID)"
-  check_series "$DATA" "$ID" "$REF" "" > "/tmp/continuity-${A}-prod.json"
-  assert_jump_ok "/tmp/continuity-${A}-prod.json" "$A" prod || { echo "prod check FAILED for $A after merge" >&2; cat "/tmp/continuity-${A}-prod.json" >&2; exit 1; }
+  check_series "$DATA" "$ID" "$REF" "" > "$TMPD/continuity-${A}-prod.json"
+  assert_jump_ok "$TMPD/continuity-${A}-prod.json" "$A" prod || { echo "prod check FAILED for $A after merge" >&2; cat "$TMPD/continuity-${A}-prod.json" >&2; exit 1; }
 done

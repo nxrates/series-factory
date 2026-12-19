@@ -245,23 +245,25 @@ fn cli_late_reference_exits_one() {
 
 #[test]
 fn cli_ref_first_row_30s_late_within_tol_exits_zero() {
-    // Live ref stamped at cycle now (first ref row d0+60s on the minute grid, 30s
-    // threshold), checked rows start at d0 exactly, sigma derived (no
-    // --jump-sigma): must pass. The 1h-late case above still fails.
+    // Real 30 s late first ref row (d0+30s extra row, then minute grid from
+    // d0+60s). Checked rows track the ref walk exactly; sigma derived.
+    // RED before: checked sawtooth-wrap vs +-1bp ref -> jumps_over_k=15.
     let root = tmp("refedge");
     let (id, ref_id) = (941u64, 942u64);
     let day = "2026-12-04";
     let d0 = day_start_ms(day.parse().unwrap());
     let (mut rows, mut refs) = (vec![], vec![]);
-    let mut ref_px = 100.0f64;
-    let mut t = d0;
-    while t < d0 + MS_PER_DAY {
-        rows.push(rec(id, t, 1.0 + (t / 60_000 % 97) as f64 * 1e-5, 0));
-        if t >= d0 + 30_000 {
-            if t > d0 + 30_000 { ref_px *= if (t / 60_000) % 2 == 0 { 1.00001 } else { 0.99999 }; }
-            refs.push(rec(ref_id, t, ref_px, 0));
-        }
-        t += 60_000;
+    let walk = |k: i64| -> f64 { if k % 2 == 0 { 1.00001 } else { 0.99999 } };
+    let mut px = 1.0f64;
+    for k in 0..(MS_PER_DAY / 60_000) {
+        if k > 0 { px *= walk(k); }
+        rows.push(rec(id, d0 + k * 60_000, px, 0));
+    }
+    refs.push(rec(ref_id, d0 + 30_000, 100.0, 0));
+    let mut rp = 100.0f64;
+    for kk in 1..(MS_PER_DAY / 60_000) {
+        rp *= walk(kk);
+        refs.push(rec(ref_id, d0 + kk * 60_000, rp, 0));
     }
     write_day(&root, id, day, &rows);
     write_day(&root, ref_id, day, &refs);
@@ -274,5 +276,32 @@ fn cli_ref_first_row_30s_late_within_tol_exits_zero() {
     ]);
     assert_eq!(code, 0, "out={out}");
     assert!(out.contains("\"ok\": true"), "out={out}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn cli_truncated_reference_tail_exits_one() {
+    let root = tmp("reftailcli");
+    let (id, ref_id) = (951u64, 952u64);
+    let day = "2026-12-05";
+    let d0 = day_start_ms(day.parse().unwrap());
+    let (mut rows, mut refs) = (vec![], vec![]);
+    let mut t = d0;
+    while t < d0 + MS_PER_DAY {
+        rows.push(rec(id, t, 1.0 + (t / 60_000 % 89) as f64 * 1e-5, 0));
+        if t < d0 + MS_PER_DAY - 7_200_000 { refs.push(rec(ref_id, t, 100.0, 0)); }
+        t += 60_000;
+    }
+    write_day(&root, id, day, &rows);
+    write_day(&root, ref_id, day, &refs);
+    let (code, out) = run(&[
+        "--data-root", root.to_str().unwrap(),
+        "--ticker-id", &id.to_string(),
+        "--from", "2026-12-05", "--to", "2026-12-05",
+        "--ref-ticker-id", &ref_id.to_string(),
+        "--jump-sigma", "0.01", "--json",
+    ]);
+    assert_eq!(code, 1, "out={out}");
+    assert!(out.contains("\"ok\": false"), "out={out}");
     std::fs::remove_dir_all(&root).ok();
 }

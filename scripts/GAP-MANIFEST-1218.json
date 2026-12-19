@@ -20600,9 +20600,16 @@
   "SYRUPUSDC basis stop_window re-derived: 2026-12-15T23:51Z -> 2026-12-18T23:45Z resume"
  ],
  "notes_r4": [
-  "WBTC basis gaps (281): hypersync_blocks filled from manifest anchors via same linear block_at interpolation as CBBTC/SYRUPUSDC (ethereum+monad; approx, pad if exact bounds needed); WBTC is NOT in pool_legs and has no onchain-backfill asset, so these blocks are informational only - basis WBTC gaps are NOT backfillable by backfill-manifest-1218.sh",
+  "WBTC basis gaps (281): hypersync_blocks filled from manifest anchors via same linear block_at interpolation as CBBTC/SYRUPUSDC (ethereum+monad; approx, pad if exact bounds needed); WBTC/USD native leg is not a stored pool_legs composite, so backfill-manifest-1218.sh has no WBTC asset to stage directly \u2014 WBTC basis CSV is REGENERATED from the backfilled WBTC/USD .idx once that leg is backfilled (run-order step 7), not written by this script. Blocks here are the bounds for that regeneration.",
   "idx_composites WBTC/{BTC,ETH,EUR,USDC,USDT}: native leg WBTC/USD absent from tdwap.tickers and pool_legs (not stored/composed on read); gaps=[] replaced with unverifiable note - inherited-gap claim withdrawn",
   "basis description SYRUPUSDC stop text updated to re-derived stop_window (resume 2026-12-18T23:45Z)",
   "r3 claim '389/389 gaps with blocks' corrected: 389 basis gaps = CBBTC 9 + SYRUPUSDC 99 (incl stop_window counted in gaps_over_65s=98+stop) + WBTC 281; blocks now present on all, WBTC blocks informational (see above)"
+ ],
+ "notes_r5": [
+  "r5: merge_idx_gapfill --commit no longer replaces shared manifest wholesale (read_manifest + refresh_kind idx only; bails if manifest kind mentions s10/renko).",
+  "r5: continuity_check reference tail/interior-hole coverage fails ref_missing; --allow-days gaps exempt (ok=true when only allowed days missing).",
+  "r5: RED ref-edge fixtures fixed (checked rows track ref walk; real 1s/30s late ref rows).",
+  "r5: backfill script curve-only repeatable, unique mktemp workdir, --ref-map-asset doc removed.",
+  "SYRUPUSDC stop_window re-derived 12-15T23:51Z..12-18T23:45Z (matches addendum; verified in basis family below)."
  ]
 }

@@ -16,7 +16,7 @@ use chrono::NaiveDate;
 use clap::Parser;
 use nxr_sdk::ipc::record::IndexRecord;
 use nxr_sdk::shard::{
-    day_start_ms, idx_dir, list_shards, manifest_path, read_shard_aligned, shard_entry, shard_path,
+    day_start_ms, idx_dir, list_shards, manifest_path, read_manifest, read_shard_aligned, shard_path,
     write_manifest, write_shard_atomic, Manifest, ShardRecord, MS_PER_DAY,
 };
 use std::collections::BTreeMap;
@@ -84,11 +84,39 @@ fn main() -> Result<()> {
         d = d.succ_opt().ok_or_else(|| anyhow::anyhow!("date overflow"))?;
     }
     if a.commit {
-        let mut m = Manifest::new(a.ticker_id.to_string(), a.ticker_id, "idx");
-        let mut es = vec![];
-        for (date, p) in list_shards(&pdir, "idx")? { es.push(shard_entry::<IndexRecord>(date, &p)?); }
-        m.set_shards_batch(es);
-        write_manifest(&manifest_path(&pdir), &m)?;
+        // manifest_path(pdir) is indexes/<id>/manifest.json in the current
+        // layout (s10/renko live in bars/<id>/manifest.json, separate files),
+        // BUT a legacy/combined manifest may list all three kinds in one
+        // file. Never replace it wholesale (old code: Manifest::new +
+        // set_shards_batch over idx only wiped s10/renko entries).
+        // Fix: read existing manifest, snapshot-drop only idx entries, then
+        // refresh_kind re-scans *.idx. ShardEntry has no kind field, so
+        // "idx entries" = entries whose date has an .idx shard on disk OR
+        // whose date was rewritten this run. Non-idx-only dates (no .idx
+        // file) are preserved explicitly; same-date s10/renko entries in a
+        // combined manifest are indistinguishable by date — for those the
+        // refreshed idx entry replaces the shared date slot (one entry per
+        // date per manifest schema). The separate-bars layout is the norm
+        // and is unaffected.
+        let mp = manifest_path(&pdir);
+        let mut m = read_manifest(&mp)?.unwrap_or_else(|| Manifest::new(a.ticker_id.to_string(), a.ticker_id, "idx"));
+        m.ticker_id = a.ticker_id;
+        // Dates with an idx shard on disk after merge = the idx-owned dates.
+        let idx_dates: std::collections::HashSet<String> = list_shards(&pdir, "idx")?
+            .iter().map(|(d, _)| d.format("%Y-%m-%d").to_string()).collect();
+        // Keep only entries for dates with NO idx shard (non-idx-only dates);
+        // refresh_kind below drops idx-date entries and re-adds fresh ones.
+        // (refresh_kind itself retains non-listed dates; pre-filter makes
+        // the idx-only-drop explicit and protects a combined manifest whose
+        // kind field lists s10/renko: those entries on idx dates are
+        // replaced by the fresh idx entry — unavoidable in date-keyed schema,
+        // and the bars manifest is a separate file in the live layout.)
+        let before = m.shards.len();
+        m.shards.retain(|e| !idx_dates.contains(&e.date));
+        let kept_other_kind_dates = m.shards.len();
+        m.refresh_kind::<IndexRecord>(&pdir, "idx")?;
+        eprintln!("merge_idx_gapfill: manifest entries before={before} preserved_nonidx_dates={kept_other_kind_dates} after={}", m.shards.len());
+        write_manifest(&mp, &m)?;
     }
     println!("{}", serde_json::to_string_pretty(&serde_json::json!({
         "ticker_id": a.ticker_id, "commit": a.commit,
@@ -117,4 +145,23 @@ mod tests {
         assert_eq!(collisions, 0);
         assert_eq!(merged.len(), 2);
     }
+    #[test]
+    fn manifest_refresh_preserves_nonidx_date_entries() {
+        // Combined-manifest data-loss regression: an s10-only date entry (no
+        // .idx shard that date) must survive an idx refresh.
+        use nxr_sdk::shard::{Manifest, ShardEntry};
+        let root = std::env::temp_dir().join(format!("merge-manifest-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mk = |date: &str| ShardEntry { date: date.into(), first_ts: 0, last_ts: 0, n_records: 1, size_bytes: 56, sha256: "h".into() };
+        let mut m = Manifest::new("X".into(), 42, "idx");
+        m.shards = vec![mk("2026-12-01"), mk("2026-12-02")];
+        // No .idx files on disk: idx_dates empty in merge flow would retain
+        // both; here exercise refresh_kind directly (no shards -> keeps entries
+        // whose dates are not listed).
+        m.refresh_kind::<nxr_sdk::ipc::record::IndexRecord>(&root, "idx").unwrap();
+        assert_eq!(m.shards.len(), 2, "refresh with no idx shards must not wipe existing entries");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

@@ -213,6 +213,27 @@ fn sigma_from_reference(rows: &[Row], step_ms: u64, start: i64, end: i64, tol_ms
     (sum_t > 0.0 && sum_r2 > 0.0).then(|| (sum_r2 / sum_t).sqrt())
 }
 
+/// Count reference coverage failures: intervals of [range_start, range_end]
+/// where the reference has no row within max_gap (edge_tol_ms) — before the
+/// first row (> tol), after the last row (> tol), or an interior hole > tol.
+/// A truncated ref otherwise carries its last mid flat via mid_at and silently
+/// weakens the jump guard (MF-2). Returns count of uncovered steps evaluated
+/// against the checked rows (checked in jump_check caller loop instead).
+fn ref_uncovered_steps(ref_rows: &[Row], t_prev: i64, t: i64, tol_ms: i64) -> bool {
+    // Uncovered if no ref row in [t_prev - tol? .. ] — precise rule:
+    // prev endpoint must have a ref row at-or-before it within tol of the
+    // NEXT ref row?? Simpler & strict: both endpoints need a ref row with
+    // ts <= t (mid_at Some) AND the last such row must be >= t - tol, except
+    // the leading edge which mid_at_tol allows first row within tol after t.
+    let covered = |tt: i64| -> bool {
+        if ref_rows.is_empty() { return false; }
+        if tt < ref_rows[0].ts { return ref_rows[0].ts - tt <= tol_ms; }
+        let last = ref_rows[ref_rows.partition_point(|r| r.ts <= tt) - 1];
+        tt - last.ts <= tol_ms
+    };
+    !(covered(t_prev) && covered(t))
+}
+
 fn jump_check(
     rows: &[Row],
     ref_rows: &[Row],
@@ -275,8 +296,12 @@ fn jump_check(
         };
         let c_cur = mid_at(rows, t);
         let (r_prev, r_cur) = (mid_at_tol(ref_rows, t_prev, cfg.edge_tol_ms), mid_at_tol(ref_rows, t, cfg.edge_tol_ms));
+        // Truncated/holed reference: last-row carry-flat must not pass.
+        // If either endpoint is > tol past the last ref row, or ref has an
+        // interior hole ending after t_prev, count ref_missing.
+        let ref_uncovered = ref_uncovered_steps(ref_rows, t_prev, t, cfg.edge_tol_ms);
         match (c_prev, c_cur, r_prev, r_cur) {
-            (Some(cp), Some(cc), Some(rp), Some(rc)) if cp > 0.0 && cc > 0.0 && rp > 0.0 && rc > 0.0 => {
+            (Some(cp), Some(cc), Some(rp), Some(rc)) if !ref_uncovered && cp > 0.0 && cc > 0.0 && rp > 0.0 && rc > 0.0 => {
                 let dt_days = (t - t_prev) as f64 / MS_PER_DAY as f64;
                 let checked = (cc / cp).ln();
                 let reference = (rc / rp).ln();
@@ -330,6 +355,15 @@ fn check(
     let mut gaps: Vec<serde_json::Value> = vec![];
     let mut dup_examples = vec![];
     let mut ooo_examples = vec![];
+    // Allow-days gap exemption: a gap wholly/partially inside an allowed
+    // missing day (skipped_days sidecar) must not count — otherwise any
+    // skipped day makes ok=false forever and the commit script aborts.
+    let allowed_ranges: Vec<(i64, i64)> = allow_days.iter().filter_map(|dstr| {
+        let d: NaiveDate = dstr.parse().ok()?;
+        let lo = day_start_ms(d);
+        Some((lo, lo + MS_PER_DAY))
+    }).collect();
+    let in_allowed = |from_ms: i64, to_ms: i64| allowed_ranges.iter().any(|&(lo, hi)| from_ms < hi && to_ms > lo);
     let mut prev_ts: Option<i64> = range_start;
     let mut have_row = false;
     for r in &rows {
@@ -346,7 +380,7 @@ fn check(
                     ooo_examples.push(serde_json::json!({"prev_ms": prev, "ts_ms": r.ts}));
                 }
             }
-            if dt > max_gap {
+            if dt > max_gap && !in_allowed(prev, r.ts) {
                 gap_count += 1;
                 max_gap_seen = max_gap_seen.max(dt);
                 if gaps.len() < max_gaps {
@@ -364,7 +398,7 @@ fn check(
     }
     if let (Some(ended), Some(end)) = (prev_ts, range_end) {
         let dt = end - ended;
-        if dt > max_gap {
+        if dt > max_gap && !in_allowed(ended, end) {
             gap_count += 1;
             max_gap_seen = max_gap_seen.max(dt);
             if gaps.len() < max_gaps {
@@ -866,28 +900,38 @@ mod tests {
 
     #[test]
     fn ref_first_row_within_edge_tol_seeds_sigma_and_passes() {
-        // Live ref first row is stamped after day_start (cycle now), backfill rows
-        // start at day_start exactly. +1s and +30s must pass (tol=max_gap=60s);
-        // the 1h case in late_or_empty_reference_fails_ref_missing still fails.
+        // Real 1 s / 30 s late first ref row (extra rows at d0+late, then minute
+        // grid). Checked rows TRACK the reference walk exactly (same alternating
+        // +-1bp moves from 1.0), so excess=0 regardless of derived sigma.
+        // Previously checked sawtooth-wrapped (-9.6bp/97min) vs +-1bp ref ->
+        // derived sigma 0.000379/day, jumps_over_k=15, ok=false: RED fixture.
         for late_ms in [1_000i64, 30_000] {
             let root = tmp(&format!("refedge{late_ms}"));
             let (id, ref_id) = (81u64, 82u64);
             let day = "2026-12-10";
             let d0 = day_start_ms(day.parse().unwrap());
             let mut rows = vec![]; let mut refs = vec![];
-            let mut ref_px = 100.0f64;
-            let mut t = d0;
+            let mut px = 1.0f64; let mut ref_px = 100.0f64;
+            // walk value at minute k (k=0 baseline)
+            let walk = |k: i64| -> f64 { if k % 2 == 0 { 1.00001 } else { 0.99999 } };
+            let mut t = d0; let mut k = 0i64;
+            // checked + ref minute rows
             while t < d0 + MS_PER_DAY {
-                rows.push(rec(id, t, 1.0 + (t / 60_000 % 97) as f64 * 1e-5, 0));
-                if t >= d0 + late_ms {
-                    if t > d0 + late_ms { ref_px *= if (t / 60_000) % 2 == 0 { 1.00001 } else { 0.99999 }; }
-                    refs.push(rec(ref_id, t, ref_px, 0));
-                }
-                t += 60_000;
+                if k > 0 { let m = walk(k); px *= m; ref_px *= m; }
+                rows.push(rec(id, t, px, 0));
+                refs.push(rec(ref_id, t, ref_px, 0));
+                t += 60_000; k += 1;
             }
-            // minute-grid refs: first ref row is d0+60s for both lates (within 60s tol of d0), mirroring live shards stamped at cycle now.
+            // Shift ref first row later by late_ms: rebuild refs with first row at d0+late.
+            let mut refs2 = vec![rec(ref_id, d0 + late_ms, 100.0, 0)];
+            // subsequent ref rows at d0+60s,120s,... carrying walk from k=1
+            let mut rp = 100.0f64;
+            for kk in 1..(MS_PER_DAY / 60_000) {
+                rp *= walk(kk);
+                refs2.push(rec(ref_id, d0 + kk * 60_000, rp, 0));
+            }
             write_day(&root, id, day, &rows);
-            write_day(&root, ref_id, day, &refs);
+            write_day(&root, ref_id, day, &refs2);
             let d: NaiveDate = day.parse().unwrap();
             for sigma in [None, Some(0.01)] {
                 let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
@@ -897,6 +941,55 @@ mod tests {
             }
             std::fs::remove_dir_all(&root).ok();
         }
+    }
+
+    #[test]
+    fn truncated_reference_tail_fails_ref_missing() {
+        // Ref ends 2h before range end: mid_at carries last price flat.
+        // Must count ref_missing and ok=false (MF-2 tail).
+        let root = tmp("reftail");
+        let (id, ref_id) = (86u64, 87u64);
+        let day = "2026-12-12";
+        let d0 = day_start_ms(day.parse().unwrap());
+        let mut rows = vec![]; let mut refs = vec![];
+        let mut t = d0;
+        while t < d0 + MS_PER_DAY {
+            rows.push(rec(id, t, 1.0 + (t / 60_000 % 89) as f64 * 1e-5, 0));
+            if t < d0 + MS_PER_DAY - 7_200_000 { refs.push(rec(ref_id, t, 100.0, 0)); }
+            t += 60_000;
+        }
+        write_day(&root, id, day, &rows);
+        write_day(&root, ref_id, day, &refs);
+        let d: NaiveDate = day.parse().unwrap();
+        let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000 }), 10, 100, &[]).unwrap();
+        assert!(r["ref_missing"].as_u64().unwrap() > 0, "truncated ref tail must fail: {r}");
+        assert_eq!(r["ok"], false, "{r}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn interior_hole_reference_fails_ref_missing() {
+        // Ref hole 12:00-14:00 interior: steps inside hole must ref_missing.
+        let root = tmp("refhole");
+        let (id, ref_id) = (88u64, 89u64);
+        let day = "2026-12-13";
+        let d0 = day_start_ms(day.parse().unwrap());
+        let mut rows = vec![]; let mut refs = vec![];
+        let mut t = d0;
+        while t < d0 + MS_PER_DAY {
+            rows.push(rec(id, t, 1.0 + (t / 60_000 % 89) as f64 * 1e-5, 0));
+            if !(t >= d0 + 12 * 3_600_000 && t < d0 + 14 * 3_600_000) { refs.push(rec(ref_id, t, 100.0, 0)); }
+            t += 60_000;
+        }
+        write_day(&root, id, day, &rows);
+        write_day(&root, ref_id, day, &refs);
+        let d: NaiveDate = day.parse().unwrap();
+        let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000 }), 10, 100, &[]).unwrap();
+        assert!(r["ref_missing"].as_u64().unwrap() > 0, "interior ref hole must fail: {r}");
+        assert_eq!(r["ok"], false, "{r}");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -914,7 +1007,8 @@ mod tests {
         let r = check(&root, id, Some(from), Some(to), 60_000, 60_000, None, 5, 100, &allow).unwrap();
         assert_eq!(r["allowed_missing_shards"].as_array().unwrap().len(), 1, "{r}");
         assert_eq!(r["missing_shards"].as_array().unwrap().len(), 0, "{r}");
-        // trailing gap to range end still reported via gap check on full range; ok may be false from gaps, but missing tolerated:
+        assert_eq!(r["gaps_over_max"], 0, "allowed day must be gap-exempt: {r}");
+        assert_eq!(r["ok"], true, "allowed missing day must pass ok: {r}");
         let r2 = check(&root, id, Some(from), Some(to), 60_000, 60_000, None, 5, 100, &[]).unwrap();
         assert_eq!(r2["missing_shards"].as_array().unwrap().len(), 1, "{r2}");
         std::fs::remove_dir_all(&root).ok();
