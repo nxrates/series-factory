@@ -1584,7 +1584,7 @@ mod tests {
         assert!(r.len() > 1 && r.windows(2).all(|w| w[1].0 - w[0].0 == HEARTBEAT_MS));
         assert!(r[1..].iter().all(|x| x.1.index.flags & FLAG_HEARTBEAT_SENTINEL != 0));
         assert_eq!(r[0].1.index.flags & FLAG_HEARTBEAT_SENTINEL, 0);
-        assert!(st.held_pct[0] <= 0.1 && st.dropped_pct[0] == 0.0, "fresh legs must not report held: {st:?}");
+        assert!(st.held_pct[0] <= 0.1 && st.dropped_pct[0] == 0.0, "fresh legs must not report held: {:?}", st.held_pct);
     }
 
     #[test]
