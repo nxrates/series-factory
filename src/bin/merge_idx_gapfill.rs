@@ -11,20 +11,41 @@
 //! `staging_outside_holes`. Re-running yields identical bytes (idempotent).
 //! Dry-run by default; `--commit` writes. Days >= today (UTC) are refused (live tail).
 //!
+//! Preflight (pass 1, before the first prod write) runs on the post-merge state
+//! of the WHOLE range: rewritten days as merged, untouched days as their prod
+//! shard stays on disk.
+//!   * Gaps, in process: stitched across midnight from range start to range end
+//!     exactly like continuity-check, against `--check-max-gap-ms` (its max gap;
+//!     300 s for curve-only tickers). Any hole aborts `--commit`, also on a day
+//!     that gained no staging row: the post-merge prod check is strict
+//!     range-wide, so a hole anywhere would fail it only after prod was written.
+//!   * Every other continuity predicate (duplicate / out-of-order ts, flat runs,
+//!     jumps against the reference at the prod|staging seams, missing shards):
+//!     continuity-check itself, run on `--preview-root`. A dry run with
+//!     `--preview-root DIR` writes the post-merge state there (never prod);
+//!     `--commit --preview-root DIR` refuses unless DIR still matches that state
+//!     byte for byte, so the rows checked are exactly the rows written.
+//!     backfill-manifest-1218.sh runs preview -> continuity-check -> commit.
+//!     `--commit` WITHOUT `--preview-root` checks gaps only.
+//!
+//! Every `--commit` run that passes the preflight refreshes the manifest from
+//! the disk listing (written only when it differs), so a run killed after its
+//! shard writes is healed by the next run even when that run writes nothing.
+//!
 //! ```text
 //! merge-idx-gapfill --data-root /data --staging-root /staging --ticker-id <id> \
-//!   --from 2026-12-01 --to 2026-12-17 [--commit]
+//!   --from 2026-12-01 --to 2026-12-17 [--preview-root /staging/.merge-preview/<id>] [--commit]
 //! ```
 use anyhow::{bail, Context, Result};
 use chrono::NaiveDate;
 use clap::Parser;
 use nxr_sdk::ipc::record::IndexRecord;
 use nxr_sdk::shard::{
-    day_start_ms, idx_dir, manifest_path, read_manifest, read_shard_aligned, shard_path,
-    write_manifest, write_shard_atomic, Manifest, ShardRecord, MS_PER_DAY,
+    day_start_ms, idx_dir, list_shards, manifest_path, read_manifest, read_shard_aligned,
+    shard_path, write_manifest, write_shard_atomic, Manifest, ShardRecord, MS_PER_DAY,
 };
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug)]
 #[command(about = "Idempotently merge staged .idx shards into prod shards (dedupe on ts).")]
@@ -37,6 +58,12 @@ struct Args {
     #[arg(long)] commit: bool,
     /// Prod holes narrower than this are not backfilled (continuity's max gap).
     #[arg(long, default_value_t = 60_000)] max_gap_ms: i64,
+    /// Range-wide preflight gap limit: continuity-check's max gap for this
+    /// ticker (300 s for curve-only). Defaults to --max-gap-ms.
+    #[arg(long)] check_max_gap_ms: Option<i64>,
+    /// Dry run: write the post-merge state of every day here (to run
+    /// continuity-check on). With --commit: refuse unless it still matches.
+    #[arg(long)] preview_root: Option<PathBuf>,
 }
 
 fn day_start(d: NaiveDate) -> u64 { day_start_ms(d) as u64 }
@@ -70,17 +97,7 @@ fn clip_staging_to_prod_holes<T>(
     if prod_ts.is_empty() {
         return (staging, 0);
     }
-    let mut holes: Vec<(i64, i64)> = vec![];
-    let mut prev = day_lo;
-    for &ts in prod_ts {
-        if ts - prev > max_gap_ms {
-            holes.push((prev, ts));
-        }
-        prev = prev.max(ts);
-    }
-    if day_hi - prev > max_gap_ms {
-        holes.push((prev, day_hi));
-    }
+    let holes = range_holes(prod_ts.iter().copied(), day_lo, day_hi, max_gap_ms);
     let in_hole = |ts: i64| holes.iter().any(|&(lo, hi)| ts > lo && ts < hi);
     let mut kept = vec![];
     let mut dropped = 0usize;
@@ -94,21 +111,24 @@ fn clip_staging_to_prod_holes<T>(
     (kept, dropped)
 }
 
-/// Every hole wider than `max_gap_ms` in a merged day, edges included. A
-/// staging row is only kept inside a prod hole, so on a day the merge touches
-/// a hole left here is data staging was meant to cover: the shell's prod
-/// continuity-check would catch it only AFTER the shard was rewritten. The
-/// caller filters by whether the day had staging. `rows` must be ts-sorted.
-fn residual_holes(rows: &[IndexRecord], day_lo: i64, day_hi: i64, max_gap_ms: i64) -> Vec<(i64, i64)> {
+/// Every hole wider than `max_gap_ms` in ascending `ts` over `[lo, hi)`, edges
+/// included. Over the whole range this is continuity-check's gap rule: the
+/// previous ts starts at the range start and carries across midnight, and the
+/// tail is measured to the range end. Per-day edges would pass a 23:59:00 |
+/// 00:01:00 seam (60 s + 60 s) that continuity sees as one 120 s gap.
+fn range_holes(ts: impl IntoIterator<Item = i64>, lo: i64, hi: i64, max_gap_ms: i64) -> Vec<(i64, i64)> {
     let mut holes = vec![];
-    let mut prev = day_lo;
-    for r in rows {
-        let ts = r.shard_ts_ms();
-        if ts - prev > max_gap_ms { holes.push((prev, ts)); }
-        prev = prev.max(ts);
+    let mut prev = lo;
+    for t in ts {
+        if t - prev > max_gap_ms { holes.push((prev, t)); }
+        prev = prev.max(t);
     }
-    if day_hi - prev > max_gap_ms { holes.push((prev, day_hi)); }
+    if hi - prev > max_gap_ms { holes.push((prev, hi)); }
     holes
+}
+
+fn fmt_ms(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms).map(|t| t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()).unwrap_or_else(|| ms.to_string())
 }
 
 /// True when the manifest lists only idx shards. A combined manifest also
@@ -116,11 +136,32 @@ fn residual_holes(rows: &[IndexRecord], day_lo: i64, day_hi: i64, max_gap_ms: i6
 /// kind field, so an idx refresh over it would silently drop the other kind.
 fn idx_only_manifest_kind(kind: &str) -> bool { kind.split(',').all(|k| k == "idx") }
 
+/// The fields a refresh can change; `last_updated` is excluded so an
+/// unchanged listing is not rewritten (re-runs stay byte-identical).
+fn manifest_key(m: &Manifest) -> serde_json::Value {
+    serde_json::json!([m.kind, m.shards, m.first_ts, m.last_ts])
+}
+
+/// Same directory, by canonical path when both exist.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
 fn main() -> Result<()> {
     let a = Args::parse();
     let today = chrono::Utc::now().date_naive();
     if a.to >= today { bail!("--to {} must be before today {today} (live tail is not ours)", a.to); }
     if a.from > a.to { bail!("--from after --to"); }
+    let check_gap = a.check_max_gap_ms.unwrap_or(a.max_gap_ms);
+    if a.max_gap_ms <= 0 || check_gap <= 0 { bail!("--max-gap-ms and --check-max-gap-ms must be positive"); }
+    if let Some(pr) = &a.preview_root {
+        if same_dir(pr, &a.data_root) || same_dir(pr, &a.staging_root) {
+            bail!("--preview-root {} must differ from --data-root and --staging-root", pr.display());
+        }
+    }
     let pdir = idx_dir(&a.data_root, a.ticker_id);
     let sdir = idx_dir(&a.staging_root, a.ticker_id);
     let _lock = if a.commit {
@@ -149,14 +190,16 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    struct DayPlan { pp: PathBuf, merged: Vec<IndexRecord>, kept: usize }
+    // `post` = the day's shard bytes after this run (merged rows when the day
+    // is rewritten, else the prod shard as it stays; None = no shard).
+    struct DayPlan { d: NaiveDate, pp: PathBuf, post: Option<Vec<u8>>, kept: usize }
     let mut plans: Vec<DayPlan> = vec![];
-    let mut residual: Vec<String> = vec![];
-    let mut report = vec![];
+    let mut report: Vec<serde_json::Value> = vec![];
+    let mut post_ts: Vec<i64> = vec![];
     let mut d = a.from;
     // Pass 1: read and validate every day BEFORE the first prod write. A corrupt
     // or unreadable shard on a later day must not leave earlier days rewritten
-    // with a stale manifest (the manifest is refreshed only after the loop).
+    // with a stale manifest.
     while d <= a.to {
         let (lo, hi) = (day_start(d), day_start(d) + MS_PER_DAY as u64);
         let pp = shard_path(&pdir, d, "idx");
@@ -184,22 +227,53 @@ fn main() -> Result<()> {
         // collision count above is the one reported.
         let (by_ts, _) = merge_prod_wins(prod, stag);
         let merged: Vec<IndexRecord> = by_ts.into_values().collect();
-        let holes_after = residual_holes(&merged, lo as i64, hi as i64, a.max_gap_ms);
-        // Only a day this merge rewrites (kept > 0) is checked: a day with no
-        // kept row is left unwritten and only reported (prod_holes_after).
-        let residual_holes = if kept > 0 { holes_after.clone() } else { vec![] };
-        if a.commit && !residual_holes.is_empty() {
-            residual.push(format!("{d} {:?}", residual_holes));
-        }
-        report.push(serde_json::json!({"date": d.to_string(), "prod_rows": prod_n, "prod_rows_outside_day": prod_outside, "prod_dup_ts": prod_dup, "staging_rows": stag_n, "staging_outside_holes": outside_holes, "collisions_prod_wins": collisions, "merged_rows": merged.len(), "residual_holes": residual_holes, "prod_holes_after": holes_after}));
-        plans.push(DayPlan { pp, merged, kept });
+        post_ts.extend(merged.iter().map(|r| r.shard_ts_ms()));
+        let post = if kept > 0 {
+            Some(bytemuck::cast_slice::<IndexRecord, u8>(&merged).to_vec())
+        } else if pp.exists() {
+            Some(std::fs::read(&pp).with_context(|| format!("read {}", pp.display()))?)
+        } else { None };
+        report.push(serde_json::json!({"date": d.to_string(), "prod_rows": prod_n, "prod_rows_outside_day": prod_outside, "prod_dup_ts": prod_dup, "staging_rows": stag_n, "staging_outside_holes": outside_holes, "collisions_prod_wins": collisions, "staging_kept": kept, "merged_rows": merged.len()}));
+        plans.push(DayPlan { d, pp, post, kept });
         d = d.succ_opt().ok_or_else(|| anyhow::anyhow!("date overflow"))?;
     }
-    // A hole that staging rows were inside but that is still wider than
-    // max_gap means staging was sparse or missing: fail before any prod write
-    // instead of reporting success and leaning on the shell continuity-check.
-    if a.commit && !residual.is_empty() {
-        bail!("--commit: holes wider than {} ms remain after merge on {} (staging sparse or missing); prod not written", a.max_gap_ms, residual.join("; "));
+    // Range-wide, stitched across midnight: a hole on ANY day (staged or not)
+    // fails the strict post-merge prod check, so it must fail here, before
+    // the first prod write.
+    let (range_lo, range_hi) = (day_start_ms(a.from), day_start_ms(a.to) + MS_PER_DAY);
+    let holes = range_holes(post_ts.iter().copied(), range_lo, range_hi, check_gap);
+    for (p, r) in plans.iter().zip(report.iter_mut()) {
+        let (lo, hi) = (day_start_ms(p.d), day_start_ms(p.d) + MS_PER_DAY);
+        let on_day: Vec<(i64, i64)> = holes.iter().copied().filter(|&(h0, h1)| h0 < hi && h1 > lo).collect();
+        r["prod_holes_after"] = serde_json::json!(on_day);
+    }
+    if a.commit && !holes.is_empty() {
+        let list: Vec<String> = holes.iter().map(|&(h0, h1)| format!("{}..{} ({} ms)", fmt_ms(h0), fmt_ms(h1), h1 - h0)).collect();
+        bail!("--commit: {} hole(s) wider than {check_gap} ms remain after merge over {}..{} (staging sparse or missing, or an unstaged day): {}; prod not written", holes.len(), a.from, a.to, list.join("; "));
+    }
+    if let Some(pr) = &a.preview_root {
+        let vdir = idx_dir(pr, a.ticker_id);
+        let have = list_shards(&vdir, "idx")?;
+        if a.commit {
+            // The preview is what continuity-check passed: write only if the
+            // post-merge state is still exactly it.
+            let want: BTreeMap<NaiveDate, &Vec<u8>> = plans.iter().filter_map(|p| p.post.as_ref().map(|b| (p.d, b))).collect();
+            let have_days: BTreeSet<NaiveDate> = have.iter().map(|(d, _)| *d).collect();
+            let want_days: BTreeSet<NaiveDate> = want.keys().copied().collect();
+            if have_days != want_days {
+                bail!("--commit: preview {} holds days {:?} but the post-merge state has {:?}; prod or staging changed since the preview (re-run preview + continuity-check); prod not written", vdir.display(), have_days, want_days);
+            }
+            for (d, p) in &have {
+                if std::fs::read(p).with_context(|| format!("read {}", p.display()))? != *want[d] {
+                    bail!("--commit: preview {} differs from the post-merge state of {d}; prod or staging changed since the preview (re-run preview + continuity-check); prod not written", p.display());
+                }
+            }
+        } else {
+            if !have.is_empty() { bail!("--preview-root {}: already holds {} shard(s); remove it first", vdir.display(), have.len()); }
+            for p in &plans {
+                if let Some(b) = &p.post { write_shard_atomic(&shard_path(&vdir, p.d, "idx"), b)?; }
+            }
+        }
     }
     // Pass 2: write only days that actually gained staging rows. A merge that
     // keeps none (every staging row outside a prod hole) must not rewrite prod,
@@ -208,41 +282,51 @@ fn main() -> Result<()> {
     let mut write_err: Option<anyhow::Error> = None;
     for p in &plans {
         if a.commit && p.kept > 0 {
-            let r = std::fs::create_dir_all(&pdir)
-                .map_err(anyhow::Error::from)
-                .and_then(|_| write_shard_atomic(&p.pp, bytemuck::cast_slice(&p.merged)));
+            let r = match &p.post {
+                Some(b) => std::fs::create_dir_all(&pdir).map_err(anyhow::Error::from).and_then(|_| write_shard_atomic(&p.pp, b)),
+                None => Err(anyhow::anyhow!("no merged rows")),
+            };
             match r {
                 Ok(()) => wrote.push(p.pp.display().to_string()),
                 Err(e) => { write_err = Some(e.context(format!("write {}", p.pp.display()))); break; }
             }
         }
     }
-    // Refresh the manifest after ANY write, even a failed one: a half-written
-    // range with a stale manifest is worse than a refreshed one.
-    if !wrote.is_empty() {
-        if let Some(mut m) = manifest.take() {
-            let before = m.shards.len();
-            match m.refresh_kind::<IndexRecord>(&pdir, "idx").and_then(|_| write_manifest(&mp, &m)) {
-                Ok(()) => eprintln!("merge_idx_gapfill: manifest entries before={before} after={}", m.shards.len()),
-                Err(e) if write_err.is_some() => eprintln!("merge_idx_gapfill: manifest refresh after a failed write: {e:#}"),
-                Err(e) => return Err(e),
-            }
+    // Refresh the manifest on EVERY commit that got here, written or not, and
+    // also after a failed write: a run killed after its shard writes left it
+    // stale, and the re-run (days now filled, kept == 0) writes no shard.
+    let mut manifest_err: Option<anyhow::Error> = None;
+    if let Some(mut m) = manifest.take() {
+        let (before, old) = (m.shards.len(), manifest_key(&m));
+        let r = m.refresh_kind::<IndexRecord>(&pdir, "idx").and_then(|_| {
+            if manifest_key(&m) == old { Ok(false) } else { write_manifest(&mp, &m).map(|_| true) }
+        });
+        match r {
+            Ok(true) => eprintln!("merge_idx_gapfill: manifest refreshed, entries before={before} after={}", m.shards.len()),
+            Ok(false) => eprintln!("merge_idx_gapfill: manifest matches disk ({before} entries)"),
+            Err(e) => manifest_err = Some(e.context(format!("refresh {}", mp.display()))),
         }
     }
-    if let Some(e) = write_err {
-        bail!("write failed after {} day(s) written ({}); manifest refreshed; restore from the prod snapshot (backfill-manifest-1218.sh): {e:#}", wrote.len(), wrote.join(", "));
+    let hint = "restore from the prod snapshot (backfill-manifest-1218.sh prints the commands)";
+    let n = wrote.len();
+    let days = wrote.join(", ");
+    match (write_err, manifest_err) {
+        (None, None) => {}
+        (Some(we), None) => bail!("write failed after {n} day(s) written [{days}]; manifest refreshed; {hint}: {we:#}"),
+        (Some(we), Some(me)) => bail!("write failed after {n} day(s) written [{days}]; manifest refresh ALSO failed, manifest stale ({me:#}); {hint}: {we:#}"),
+        (None, Some(me)) => bail!("{n} day(s) written [{days}] but the manifest refresh failed, manifest stale (a re-run with --commit heals it, or {hint}): {me:#}"),
     }
     println!("{}", serde_json::to_string_pretty(&serde_json::json!({
         "ticker_id": a.ticker_id, "commit": a.commit,
-        "range": {"from": a.from.to_string(), "to": a.to.to_string()}, "days": report,
+        "range": {"from": a.from.to_string(), "to": a.to.to_string()},
+        "check_max_gap_ms": check_gap, "range_holes": holes, "days": report,
     }))?);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{clip_staging_to_prod_holes, idx_only_manifest_kind, merge_prod_wins, residual_holes};
-    use nxr_sdk::ipc::record::IndexRecord;
+    use super::{clip_staging_to_prod_holes, idx_only_manifest_kind, merge_prod_wins, range_holes};
     use std::collections::BTreeSet;
 
     #[test]
@@ -315,25 +399,26 @@ mod tests {
     }
 
     #[test]
-    fn residual_holes_reports_every_wide_hole() {
-        use mitch::common::message_type;
-        use mitch::header::MitchHeader;
-        use mitch::index::Index;
-        use mitch::timestamp::from_epoch_ms;
-        // mitch stamps are relative to its own epoch: use a real 2026 day base.
-        let base = 1_786_320_000_000i64; // 2026-08-10 00:00:00 UTC
-        let rec = |ms: i64| IndexRecord::new(
-            MitchHeader::new(message_type::INDEX, 101, from_epoch_ms(ms), 1),
-            Index::new(1, 1.0, 1.0, 0, 1, 1, 1, 1, 1, 0),
-        );
-        let (lo, hi) = (base, base + 400_000);
-        // Empty day: the whole day is one hole (the caller filters by staging).
-        assert_eq!(residual_holes(&[], lo, hi, 60_000), vec![(lo, hi)]);
+    fn range_holes_reports_every_wide_hole() {
+        let (lo, hi) = (0i64, 400_000i64);
+        // No row: the whole range is one hole.
+        assert_eq!(range_holes([], lo, hi, 60_000), vec![(lo, hi)]);
         // Rows at lo and lo+200_000: holes [lo,lo+200_000) and [lo+200_000,hi).
-        let rows = vec![rec(lo), rec(lo + 200_000)];
-        assert_eq!(residual_holes(&rows, lo, hi, 60_000), vec![(lo, lo + 200_000), (lo + 200_000, hi)]);
-        // Hole exactly at max_gap is not a residual.
-        assert!(residual_holes(&rows, lo, lo + 400_000, 200_000).is_empty());
+        assert_eq!(range_holes([lo, lo + 200_000], lo, hi, 60_000), vec![(lo, lo + 200_000), (lo + 200_000, hi)]);
+        // Hole exactly at max_gap is not a hole.
+        assert!(range_holes([lo, lo + 200_000], lo, hi, 200_000).is_empty());
+    }
+
+    #[test]
+    fn range_holes_stitches_across_midnight() {
+        // Day 1 rows every 60 s to 23:59:00, day 2 rows from 00:01:00: each
+        // day's own edge is 60 s (<= max_gap), the seam is 120 s.
+        const DAY: i64 = 86_400_000;
+        let day1 = (0..1440).map(|k| k * 60_000);
+        let day2 = (0..1439).map(|k| DAY + 60_000 + k * 60_000);
+        let per_day = range_holes(day1.clone(), 0, DAY, 60_000).len() + range_holes(day2.clone(), DAY, 2 * DAY, 60_000).len();
+        assert_eq!(per_day, 0, "per-day edges pass the seam");
+        assert_eq!(range_holes(day1.chain(day2), 0, 2 * DAY, 60_000), vec![(DAY - 60_000, DAY + 60_000)]);
     }
 
     #[test]

@@ -28,15 +28,23 @@
 #     families.pool_legs.assets curve_only flags. Only USDAT shows 60-300s gaps
 #     in the audit, but all three get the 300s allowance when listed.)
 # Commit flow per asset: onchain-backfill -> continuity-check (staging) ->
-# snapshot prod shards -> merge-idx-gapfill --commit (fills ONLY prod holes >
-# --max-gap-ms, never interleaving with live rows) -> continuity-check (prod).
-# Any check failure aborts with the failing asset named.
+# merge-idx-gapfill preview (dry run, post-merge state of the whole range under
+# $OUT/.merge-preview/$ID, never prod) -> continuity-check (preview, strict like
+# prod: gaps, dup/ooo, flat runs, jumps at the prod|staging seams) -> snapshot
+# prod shards -> merge-idx-gapfill --commit --preview-root (fills ONLY prod
+# holes > --max-gap-ms, never interleaving with live rows; refuses unless the
+# post-merge state still equals the checked preview) -> continuity-check (prod).
+# Any check failure aborts with the failing asset named; a preview failure
+# leaves prod unwritten.
 # --force is passed to onchain-backfill (re-stage over existing staging shards,
 # sidecar and manifest): needed to re-run after a staging check failure, since
 # staging is otherwise refused as already written (onchain_backfill.rs precheck).
 # Prod shards are snapshotted per day under $OUT/.prod-snapshot/$ID/<day>.idx
-# plus manifest.json, before the merge; a prod-check failure prints the restore
-# command (it does NOT restore for you: prod is already written).
+# plus manifest.json, before the merge. Files the merge CREATES (no pre-merge
+# copy: a new day, a new asset dir, a new manifest) are listed in
+# $OUT/.prod-created-$ID.txt by diffing the dir listing before/after the merge.
+# A merge or prod-check failure prints the restore commands (cp for snapshots,
+# rm for created files); it does NOT restore for you: prod is already written.
 # WBTC: BLOCKED here. The WBTC/USD leg is not a stored pool_legs composite, so
 # there is no WBTC asset to stage; its basis CSV is regenerated from the
 # backfilled .idx afterwards (run-order step 7) and cannot be produced by this
@@ -96,17 +104,25 @@ assert r.get("ok") is True, f"{label} {asset}: ok != true: {json.dumps(r)[:800]}
 PY
 }
 restore_hint() { # snap-dir prod-dir created-list
-  local snap="$1" dest="$2" created="$3" f
-  if [[ ! -d "$snap" ]]; then echo "restore: NO SNAPSHOT for $dest (nothing was backed up)"; return; fi
+  local snap="$1" dest="$2" created="$3" f any=0
   echo "restore (whole-day revert to the first snapshot; re-merges of those days are lost):"
   shopt -s nullglob
-  for f in "$snap"/*.idx; do echo "  cp -p $f $dest/"; done
-  [[ -f "$snap/manifest.json" ]] && echo "  cp -p $snap/manifest.json $dest/"
+  if [[ -d "$snap" ]]; then
+    for f in "$snap"/*.idx; do echo "  cp -p $f $dest/"; any=1; done
+    [[ -f "$snap/manifest.json" ]] && { echo "  cp -p $snap/manifest.json $dest/"; any=1; }
+  fi
   shopt -u nullglob
   if [[ -s "$created" ]]; then
-    echo "  # shards created by a merge (no snapshot): delete to revert"
-    while IFS= read -r f; do [[ -n "$f" ]] && echo "  rm -f $dest/$f"; done < "$created"
+    echo "  # created by a merge (no pre-merge copy): delete to revert"
+    while IFS= read -r f; do [[ -n "$f" ]] && { echo "  rm -f $dest/$f"; any=1; }; done < "$created"
   fi
+  (( any )) || echo "  nothing to restore (no prod file before the merge, none created)"
+}
+prod_files() { # dir -> basenames of its .idx shards and manifest.json, one per line
+  local f
+  shopt -s nullglob
+  for f in "$1"/*.idx "$1"/manifest.json; do [[ -e "$f" ]] && basename "$f"; done
+  shopt -u nullglob
 }
 TMPD=$(mktemp -d "${TMPDIR:-/tmp}/backfill1218.XXXXXX")
 trap 'rm -rf "$TMPD"' EXIT
@@ -141,53 +157,74 @@ PY
     echo "staging check FAILED for $A (continuity-check rc=$rc)" >&2
     cat "$TMPD/continuity-${A}-staging.json" >&2; exit 1
   fi
+  CHECK_GAP="${MAX_GAP_MS:-60000}"
+  for cid in "${CURVE_IDS[@]}"; do [[ "$cid" == "$ID" ]] && CHECK_GAP=300000; done   # continuity-check --curve-only-ticker gap
+  MERGE=(merge-idx-gapfill --data-root "$DATA" --staging-root "$OUT" --ticker-id "$ID" --from "$FROM" --to "$TO"
+    --max-gap-ms "${MAX_GAP_MS:-60000}" --check-max-gap-ms "$CHECK_GAP")
+  # Preflight on the exact rows the merge will write: preview the post-merge
+  # state of the whole range (never prod) and run the strict prod check on it.
+  PREVIEW="$OUT/.merge-preview/$ID"
+  rm -rf "$PREVIEW"
+  echo "   merge preview $A ($ID)"
+  "${MERGE[@]}" --preview-root "$PREVIEW" > "$TMPD/merge-${A}-preview.json" \
+    || { echo "merge preview FAILED for $A: prod NOT written" >&2; exit 1; }
+  rc=0; check_series "$PREVIEW" "$ID" "$REF" "" > "$TMPD/continuity-${A}-preview.json" || rc=$?
+  if (( rc != 0 )) || ! assert_jump_ok "$TMPD/continuity-${A}-preview.json" "$A" preview; then
+    echo "preview check FAILED for $A (continuity-check rc=$rc): prod NOT written" >&2
+    cat "$TMPD/continuity-${A}-preview.json" >&2; exit 1
+  fi
   echo "   snapshot prod shards $A ($ID)"
-  # merge rewrites the prod shard in place (no backup): copy each day ONCE, per
-  # day, plus the manifest. A re-run with a WIDER range snapshots the new days
+  # merge rewrites the prod shard in place (no backup): copy each file ONCE,
+  # plus the manifest. A re-run with a WIDER range snapshots the new days
   # and KEEPS the existing per-day copies (pristine: they are the pre-merge
   # bytes of the first run that touched that day). A copy failure leaves no
   # partial snapshot dir: copies go to $SNAP.tmp, renamed only on success.
   # NOTE: a kept day is the state at its first snapshot, not at the start of
   # this run: restoring it also reverts any later successful merge of that day.
   SNAP="$OUT/.prod-snapshot/$ID"
-  # Days with no prod shard before the merge get a new one: record them so the
-  # restore can delete what the merge created (a snapshot cannot cover them).
+  PDIR="$DATA/indexes/$ID"
+  # Files a merge creates have no pre-merge copy: they are recorded here (diff
+  # of the dir listing before/after the merge) so the restore deletes them. A
+  # file an EARLIER run created is merge output too: never snapshot it (its
+  # pristine state is "absent"), keep it on the delete list.
   CREATED="$OUT/.prod-created-$ID.txt"
   touch "$CREATED"
-  if [[ -d "$DATA/indexes/$ID" ]]; then
-    mkdir -p "$SNAP"
-    shopt -s nullglob
-    for f in "$DATA"/indexes/"$ID"/*.idx; do
-      b="$(basename "$f")"
-      [[ -e "$SNAP/$b" ]] && continue   # first snapshot wins (pristine)
-      rm -rf "$SNAP.tmp"; mkdir -p "$SNAP.tmp"
-      cp -p "$f" "$SNAP.tmp/$b" || { rm -rf "$SNAP.tmp"; echo "snapshot copy FAILED for $A: $f" >&2; exit 1; }
-      mv "$SNAP.tmp/$b" "$SNAP/$b"
-    done
-    mf="$DATA/indexes/$ID/manifest.json"
-    for f in "$DATA"/indexes/"$ID"/*.idx; do
-      b="$(basename "$f")"; grep -qxF "$b" "$CREATED" 2>/dev/null || [[ -e "$SNAP/$b" ]] || echo "$b" >> "$CREATED"
-    done
-    if [[ -f "$mf" && ! -e "$SNAP/manifest.json" ]]; then
-      rm -rf "$SNAP.tmp"; mkdir -p "$SNAP.tmp"
-      cp -p "$mf" "$SNAP.tmp/manifest.json" || { rm -rf "$SNAP.tmp"; echo "snapshot copy FAILED for $A: $mf" >&2; exit 1; }
-      mv "$SNAP.tmp/manifest.json" "$SNAP/manifest.json"
-    fi
-    rm -rf "$SNAP.tmp"
-    shopt -u nullglob
-    if [[ -z "$(ls -A "$SNAP" 2>/dev/null)" ]]; then
-      echo "snapshot EMPTY for $A ($ID): refusing to merge without a backup" >&2; exit 1
-    fi
-    restore_hint "$SNAP" "$DATA/indexes/$ID" "$CREATED"
-  fi
+  PRE="$TMPD/prod-pre-$ID.txt"
+  prod_files "$PDIR" > "$PRE"
+  mkdir -p "$SNAP"
+  while IFS= read -r b; do
+    grep -qxF "$b" "$CREATED" && continue
+    [[ -e "$SNAP/$b" ]] && continue   # first snapshot wins (pristine)
+    rm -rf "$SNAP.tmp"; mkdir -p "$SNAP.tmp"
+    cp -p "$PDIR/$b" "$SNAP.tmp/$b" || { rm -rf "$SNAP.tmp"; echo "snapshot copy FAILED for $A: $PDIR/$b" >&2; exit 1; }
+    mv "$SNAP.tmp/$b" "$SNAP/$b"
+  done < "$PRE"
+  rm -rf "$SNAP.tmp"
+  # Every pre-merge file must be restorable: snapshotted, or earlier merge output.
+  while IFS= read -r b; do
+    grep -qxF "$b" "$CREATED" || [[ -e "$SNAP/$b" ]] || { echo "snapshot MISSING $b for $A ($ID): refusing to merge without a backup" >&2; exit 1; }
+  done < "$PRE"
+  restore_hint "$SNAP" "$PDIR" "$CREATED"
+  record_created() {
+    local b
+    while IFS= read -r b; do
+      grep -qxF "$b" "$PRE" || grep -qxF "$b" "$CREATED" || echo "$b" >> "$CREATED"
+    done < <(prod_files "$PDIR")
+  }
   echo "   merge $A ($ID)"
-  merge-idx-gapfill --data-root "$DATA" --staging-root "$OUT" --ticker-id "$ID" --from "$FROM" --to "$TO" --max-gap-ms "${MAX_GAP_MS:-60000}" --commit
+  rc=0; "${MERGE[@]}" --preview-root "$PREVIEW" --commit || rc=$?
+  record_created
+  if (( rc != 0 )); then
+    echo "merge FAILED for $A (rc=$rc): prod may be PARTLY written" >&2
+    restore_hint "$SNAP" "$PDIR" "$CREATED" >&2
+    exit 1
+  fi
   echo "   continuity-check prod $A ($ID)"
   rc=0; check_series "$DATA" "$ID" "$REF" "" > "$TMPD/continuity-${A}-prod.json" || rc=$?
   if (( rc != 0 )) || ! assert_jump_ok "$TMPD/continuity-${A}-prod.json" "$A" prod; then
     echo "prod check FAILED for $A after merge (continuity-check rc=$rc): prod is WRITTEN" >&2
     cat "$TMPD/continuity-${A}-prod.json" >&2
-    restore_hint "$SNAP" "$DATA/indexes/$ID" "$CREATED" >&2
+    restore_hint "$SNAP" "$PDIR" "$CREATED" >&2
     exit 1
   fi
 done
