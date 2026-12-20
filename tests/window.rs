@@ -273,3 +273,43 @@ fn merge_idx_gapfill_refuses_combined_manifest_without_writing() {
     assert_eq!(std::fs::read(&mp).unwrap(), man_before, "manifest must be unchanged");
     let _ = std::fs::remove_dir_all(&r);
 }
+
+/// A staging row that fills only the LEFT edge of a prod hole leaves most of
+/// the hole uncovered. The old residual check required a staging ts strictly
+/// inside the hole, so it reported success and the shell continuity-check
+/// caught the gap only after the shard was rewritten. The preflight must abort
+/// before the write.
+#[test]
+fn merge_idx_gapfill_aborts_on_left_edge_only_fill_without_writing() {
+    use nxr_sdk::shard::{idx_dir, manifest_path, shard_path, write_manifest, Manifest};
+    let r = root("gapfill-residual");
+    let id = 4343u64;
+    let day: chrono::NaiveDate = "2026-08-10".parse().unwrap();
+    let pdir = idx_dir(&r, id);
+    std::fs::create_dir_all(&pdir).unwrap();
+    let pp = shard_path(&pdir, day, "idx");
+    // Prod: one row at 70 s. Hole [0, 70 s) is 70 s > max_gap 60 s.
+    std::fs::write(&pp, bytemuck::cast_slice(&[idx_record(D10 + 70_000)])).unwrap();
+    let before = std::fs::read(&pp).unwrap();
+    let mp = manifest_path(&pdir);
+    write_manifest(&mp, &Manifest::new(id.to_string(), id, "idx")).unwrap();
+    let man_before = std::fs::read(&mp).unwrap();
+    let sdir = idx_dir(&r.join("staging"), id);
+    std::fs::create_dir_all(&sdir).unwrap();
+    // Staging: one row at 5 s, inside the hole but near its left edge.
+    std::fs::write(shard_path(&sdir, day, "idx"), bytemuck::cast_slice(&[idx_record(D10 + 5_000)])).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_merge-idx-gapfill"))
+        .args([
+            "--data-root", r.to_str().unwrap(),
+            "--staging-root", r.join("staging").to_str().unwrap(),
+            "--ticker-id", &id.to_string(),
+            "--from", "2026-08-10", "--to", "2026-08-10",
+            "--commit",
+        ])
+        .output()
+        .expect("run merge-idx-gapfill");
+    assert!(!out.status.success(), "uncovered hole must abort the preflight: {out:?}");
+    assert_eq!(std::fs::read(&pp).unwrap(), before, "prod shard bytes must be unchanged");
+    assert_eq!(std::fs::read(&mp).unwrap(), man_before, "manifest must be unchanged");
+    let _ = std::fs::remove_dir_all(&r);
+}

@@ -95,6 +95,19 @@ assert int(j.get("jumps_over_k",0) or 0)==0, f"{label} {asset}: jumps_over_k={j.
 assert r.get("ok") is True, f"{label} {asset}: ok != true: {json.dumps(r)[:800]}"
 PY
 }
+restore_hint() { # snap-dir prod-dir created-list
+  local snap="$1" dest="$2" created="$3" f
+  if [[ ! -d "$snap" ]]; then echo "restore: NO SNAPSHOT for $dest (nothing was backed up)"; return; fi
+  echo "restore (whole-day revert to the first snapshot; re-merges of those days are lost):"
+  shopt -s nullglob
+  for f in "$snap"/*.idx; do echo "  cp -p $f $dest/"; done
+  [[ -f "$snap/manifest.json" ]] && echo "  cp -p $snap/manifest.json $dest/"
+  shopt -u nullglob
+  if [[ -s "$created" ]]; then
+    echo "  # shards created by a merge (no snapshot): delete to revert"
+    while IFS= read -r f; do [[ -n "$f" ]] && echo "  rm -f $dest/$f"; done < "$created"
+  fi
+}
 TMPD=$(mktemp -d "${TMPDIR:-/tmp}/backfill1218.XXXXXX")
 trap 'rm -rf "$TMPD"' EXIT
 IFS=',' read -ra LIST <<< "$ASSETS"
@@ -137,6 +150,10 @@ PY
   # NOTE: a kept day is the state at its first snapshot, not at the start of
   # this run: restoring it also reverts any later successful merge of that day.
   SNAP="$OUT/.prod-snapshot/$ID"
+  # Days with no prod shard before the merge get a new one: record them so the
+  # restore can delete what the merge created (a snapshot cannot cover them).
+  CREATED="$OUT/.prod-created-$ID.txt"
+  touch "$CREATED"
   if [[ -d "$DATA/indexes/$ID" ]]; then
     mkdir -p "$SNAP"
     shopt -s nullglob
@@ -148,6 +165,9 @@ PY
       mv "$SNAP.tmp/$b" "$SNAP/$b"
     done
     mf="$DATA/indexes/$ID/manifest.json"
+    for f in "$DATA"/indexes/"$ID"/*.idx; do
+      b="$(basename "$f")"; grep -qxF "$b" "$CREATED" 2>/dev/null || [[ -e "$SNAP/$b" ]] || echo "$b" >> "$CREATED"
+    done
     if [[ -f "$mf" && ! -e "$SNAP/manifest.json" ]]; then
       rm -rf "$SNAP.tmp"; mkdir -p "$SNAP.tmp"
       cp -p "$mf" "$SNAP.tmp/manifest.json" || { rm -rf "$SNAP.tmp"; echo "snapshot copy FAILED for $A: $mf" >&2; exit 1; }
@@ -158,7 +178,7 @@ PY
     if [[ -z "$(ls -A "$SNAP" 2>/dev/null)" ]]; then
       echo "snapshot EMPTY for $A ($ID): refusing to merge without a backup" >&2; exit 1
     fi
-    echo "   restore would be: cp -p $SNAP/*.idx $DATA/indexes/$ID/ && cp -p $SNAP/manifest.json $DATA/indexes/$ID/"
+    restore_hint "$SNAP" "$DATA/indexes/$ID" "$CREATED"
   fi
   echo "   merge $A ($ID)"
   merge-idx-gapfill --data-root "$DATA" --staging-root "$OUT" --ticker-id "$ID" --from "$FROM" --to "$TO" --max-gap-ms "${MAX_GAP_MS:-60000}" --commit
@@ -167,7 +187,7 @@ PY
   if (( rc != 0 )) || ! assert_jump_ok "$TMPD/continuity-${A}-prod.json" "$A" prod; then
     echo "prod check FAILED for $A after merge (continuity-check rc=$rc): prod is WRITTEN" >&2
     cat "$TMPD/continuity-${A}-prod.json" >&2
-    echo "restore: cp -p $SNAP/*.idx $DATA/indexes/$ID/ && cp -p $SNAP/manifest.json $DATA/indexes/$ID/" >&2
+    restore_hint "$SNAP" "$DATA/indexes/$ID" "$CREATED" >&2
     exit 1
   fi
 done

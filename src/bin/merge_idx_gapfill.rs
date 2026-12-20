@@ -94,33 +94,27 @@ fn clip_staging_to_prod_holes<T>(
     (kept, dropped)
 }
 
-/// Holes still wider than `max_gap_ms` after a merge where `staging_ts` had a
-/// row inside the hole: staged rows were sparse or missing there. A hole no
-/// staging row ever reached (e.g. a trailing hole past the staged range) is not
-/// reported: the merge cannot fill what staging never covered. `rows` must be
-/// ts-sorted.
-fn residual_holes(
-    rows: &[IndexRecord],
-    day_lo: i64,
-    day_hi: i64,
-    staging_ts: &[i64],
-    max_gap_ms: i64,
-) -> Vec<(i64, i64)> {
+/// Every hole wider than `max_gap_ms` in a merged day, edges included. A
+/// staging row is only kept inside a prod hole, so on a day the merge touches
+/// a hole left here is data staging was meant to cover: the shell's prod
+/// continuity-check would catch it only AFTER the shard was rewritten. The
+/// caller filters by whether the day had staging. `rows` must be ts-sorted.
+fn residual_holes(rows: &[IndexRecord], day_lo: i64, day_hi: i64, max_gap_ms: i64) -> Vec<(i64, i64)> {
     let mut holes = vec![];
     let mut prev = day_lo;
-    let edge = |prev: i64, ts: i64, holes: &mut Vec<(i64, i64)>| {
-        if ts - prev > max_gap_ms && staging_ts.iter().any(|&t| t > prev && t < ts) {
-            holes.push((prev, ts));
-        }
-    };
     for r in rows {
         let ts = r.shard_ts_ms();
-        edge(prev, ts, &mut holes);
+        if ts - prev > max_gap_ms { holes.push((prev, ts)); }
         prev = prev.max(ts);
     }
-    edge(prev, day_hi, &mut holes);
+    if day_hi - prev > max_gap_ms { holes.push((prev, day_hi)); }
     holes
 }
+
+/// True when the manifest lists only idx shards. A combined manifest also
+/// carries s10/renko entries under the same date keys and `ShardEntry` has no
+/// kind field, so an idx refresh over it would silently drop the other kind.
+fn idx_only_manifest_kind(kind: &str) -> bool { kind.split(',').all(|k| k == "idx") }
 
 fn main() -> Result<()> {
     let a = Args::parse();
@@ -137,7 +131,7 @@ fn main() -> Result<()> {
     // shards, leaving prod changed and the manifest stale. Read it up front so
     // a refusal leaves prod bytes untouched.
     let mp = manifest_path(&pdir);
-    let manifest = if a.commit {
+    let mut manifest = if a.commit {
         // manifest_path(pdir) is indexes/<id>/manifest.json in the current
         // layout (s10/renko have their own bars/<id>/manifest.json), but a
         // legacy/combined manifest may list every kind in one file. Never
@@ -148,7 +142,7 @@ fn main() -> Result<()> {
         // layout (the norm) is unaffected because its manifest kind is "idx".
         let mut m = read_manifest(&mp)?.unwrap_or_else(|| Manifest::new(a.ticker_id.to_string(), a.ticker_id, "idx"));
         m.ticker_id = a.ticker_id;
-        if m.kind.split(',').any(|k| k != "idx") {
+        if !idx_only_manifest_kind(&m.kind) {
             bail!("{}: manifest kind {:?} lists a non-idx kind; refusing to refresh idx over it (move s10/renko to their own manifest first)", mp.display(), m.kind);
         }
         Some(m)
@@ -168,27 +162,36 @@ fn main() -> Result<()> {
         let pp = shard_path(&pdir, d, "idx");
         let sp = shard_path(&sdir, d, "idx");
         let in_day = |r: &IndexRecord| { let ts = r.shard_ts_ms(); (ts as u64) >= lo && (ts as u64) < hi };
-        let prod: Vec<(i64, IndexRecord)> = if pp.exists() {
-            read_shard_aligned::<IndexRecord>(&pp)?.into_iter().filter(|r| in_day(r)).map(|r| (r.shard_ts_ms(), r)).collect()
-        } else { vec![] };
+        let raw_prod = if pp.exists() { read_shard_aligned::<IndexRecord>(&pp)? } else { vec![] };
+        let raw_prod_n = raw_prod.len();
+        let prod: Vec<(i64, IndexRecord)> = raw_prod.into_iter().filter(|r| in_day(r)).map(|r| (r.shard_ts_ms(), r)).collect();
         let stag: Vec<(i64, IndexRecord)> = if sp.exists() {
             read_shard_aligned::<IndexRecord>(&sp)?.into_iter().filter(|r| in_day(r)).map(|r| (r.shard_ts_ms(), r)).collect()
         } else { vec![] };
         let (prod_n, stag_n) = (prod.len(), stag.len());
         let prod_ts: std::collections::BTreeSet<i64> = prod.iter().map(|(ts, _)| *ts).collect();
+        // Pass 2 rewrites the day from `merged`, i.e. from prod rows filtered by
+        // in_day() and re-keyed by ts: a prod row outside the day window, or a
+        // duplicate prod ts, would be silently deleted by a rewrite. Refuse.
+        let (prod_outside, prod_dup) = (raw_prod_n - prod_n, prod_n - prod_ts.len());
         let collisions = stag.iter().filter(|(ts, _)| prod_ts.contains(ts)).count();
-        let stag_ts: Vec<i64> = stag.iter().map(|(ts, _)| *ts).collect();
         let (stag, outside_holes) = clip_staging_to_prod_holes(&prod_ts, stag, lo as i64, hi as i64, a.max_gap_ms);
         let kept = stag.len();
+        if a.commit && kept > 0 && (prod_outside > 0 || prod_dup > 0) {
+            bail!("{d}: prod shard has {prod_outside} row(s) outside the day window and {prod_dup} duplicate ts; a rewrite would drop them");
+        }
         // Staging is clipped to prod holes, so no ts can collide here; the
         // collision count above is the one reported.
         let (by_ts, _) = merge_prod_wins(prod, stag);
         let merged: Vec<IndexRecord> = by_ts.into_values().collect();
-        let residual_holes = residual_holes(&merged, lo as i64, hi as i64, &stag_ts, a.max_gap_ms);
+        let holes_after = residual_holes(&merged, lo as i64, hi as i64, a.max_gap_ms);
+        // Only a day this merge rewrites (kept > 0) is checked: a day with no
+        // kept row is left unwritten and only reported (prod_holes_after).
+        let residual_holes = if kept > 0 { holes_after.clone() } else { vec![] };
         if a.commit && !residual_holes.is_empty() {
             residual.push(format!("{d} {:?}", residual_holes));
         }
-        report.push(serde_json::json!({"date": d.to_string(), "prod_rows": prod_n, "staging_rows": stag_n, "staging_outside_holes": outside_holes, "collisions_prod_wins": collisions, "merged_rows": merged.len(), "residual_holes": residual_holes}));
+        report.push(serde_json::json!({"date": d.to_string(), "prod_rows": prod_n, "prod_rows_outside_day": prod_outside, "prod_dup_ts": prod_dup, "staging_rows": stag_n, "staging_outside_holes": outside_holes, "collisions_prod_wins": collisions, "merged_rows": merged.len(), "residual_holes": residual_holes, "prod_holes_after": holes_after}));
         plans.push(DayPlan { pp, merged, kept });
         d = d.succ_opt().ok_or_else(|| anyhow::anyhow!("date overflow"))?;
     }
@@ -201,20 +204,33 @@ fn main() -> Result<()> {
     // Pass 2: write only days that actually gained staging rows. A merge that
     // keeps none (every staging row outside a prod hole) must not rewrite prod,
     // even though the merged set (filtered/re-deduped prod) may differ in bytes.
-    let mut wrote_any = false;
+    let mut wrote: Vec<String> = vec![];
+    let mut write_err: Option<anyhow::Error> = None;
     for p in &plans {
         if a.commit && p.kept > 0 {
-            std::fs::create_dir_all(&pdir)?;
-            write_shard_atomic(&p.pp, bytemuck::cast_slice(&p.merged))?;
-            wrote_any = true;
+            let r = std::fs::create_dir_all(&pdir)
+                .map_err(anyhow::Error::from)
+                .and_then(|_| write_shard_atomic(&p.pp, bytemuck::cast_slice(&p.merged)));
+            match r {
+                Ok(()) => wrote.push(p.pp.display().to_string()),
+                Err(e) => { write_err = Some(e.context(format!("write {}", p.pp.display()))); break; }
+            }
         }
     }
-    // Nothing written: leave the manifest untouched too (no prod mutation at all).
-    if let (Some(mut m), true) = (manifest, wrote_any) {
-        let before = m.shards.len();
-        m.refresh_kind::<IndexRecord>(&pdir, "idx")?;
-        eprintln!("merge_idx_gapfill: manifest entries before={before} after={}", m.shards.len());
-        write_manifest(&mp, &m)?;
+    // Refresh the manifest after ANY write, even a failed one: a half-written
+    // range with a stale manifest is worse than a refreshed one.
+    if !wrote.is_empty() {
+        if let Some(mut m) = manifest.take() {
+            let before = m.shards.len();
+            match m.refresh_kind::<IndexRecord>(&pdir, "idx").and_then(|_| write_manifest(&mp, &m)) {
+                Ok(()) => eprintln!("merge_idx_gapfill: manifest entries before={before} after={}", m.shards.len()),
+                Err(e) if write_err.is_some() => eprintln!("merge_idx_gapfill: manifest refresh after a failed write: {e:#}"),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    if let Some(e) = write_err {
+        bail!("write failed after {} day(s) written ({}); manifest refreshed; restore from the prod snapshot (backfill-manifest-1218.sh): {e:#}", wrote.len(), wrote.join(", "));
     }
     println!("{}", serde_json::to_string_pretty(&serde_json::json!({
         "ticker_id": a.ticker_id, "commit": a.commit,
@@ -225,7 +241,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clip_staging_to_prod_holes, merge_prod_wins, residual_holes};
+    use super::{clip_staging_to_prod_holes, idx_only_manifest_kind, merge_prod_wins, residual_holes};
     use nxr_sdk::ipc::record::IndexRecord;
     use std::collections::BTreeSet;
 
@@ -299,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn residual_holes_only_reports_holes_staging_reached() {
+    fn residual_holes_reports_every_wide_hole() {
         use mitch::common::message_type;
         use mitch::header::MitchHeader;
         use mitch::index::Index;
@@ -311,32 +327,22 @@ mod tests {
             Index::new(1, 1.0, 1.0, 0, 1, 1, 1, 1, 1, 0),
         );
         let (lo, hi) = (base, base + 400_000);
-        // Empty merged day: the whole day is one hole, but no staging ts -> not ours.
-        assert!(residual_holes(&[], lo, hi, &[], 60_000).is_empty());
-        // A staging row inside the day-wide hole: it is reported.
-        assert_eq!(residual_holes(&[], lo, hi, &[lo + 50_000], 60_000), vec![(lo, hi)]);
+        // Empty day: the whole day is one hole (the caller filters by staging).
+        assert_eq!(residual_holes(&[], lo, hi, 60_000), vec![(lo, hi)]);
         // Rows at lo and lo+200_000: holes [lo,lo+200_000) and [lo+200_000,hi).
         let rows = vec![rec(lo), rec(lo + 200_000)];
-        assert_eq!(residual_holes(&rows, lo, hi, &[lo + 50_000], 60_000), vec![(lo, lo + 200_000)]);
-        // A staging row in the trailing hole reports that one too.
-        assert_eq!(
-            residual_holes(&rows, lo, hi, &[lo + 50_000, lo + 300_000], 60_000),
-            vec![(lo, lo + 200_000), (lo + 200_000, hi)]
-        );
+        assert_eq!(residual_holes(&rows, lo, hi, 60_000), vec![(lo, lo + 200_000), (lo + 200_000, hi)]);
         // Hole exactly at max_gap is not a residual.
-        assert!(residual_holes(&rows, lo, lo + 400_000, &[lo + 50_000], 200_000).is_empty());
+        assert!(residual_holes(&rows, lo, lo + 400_000, 200_000).is_empty());
     }
 
     #[test]
-    fn manifest_with_nonidx_kind_is_refused() {
-        // The commit path bails when the manifest kind lists s10/renko: an
-        // idx refresh would silently drop the same-date entry of the other
-        // kind (ShardEntry has no kind field). Check the predicate the bail
-        // uses, on the kinds that exist in the tree.
-        let refuses = |kind: &str| kind.split(',').any(|k| k != "idx");
-        assert!(!refuses("idx"));
-        assert!(refuses("s10"));
-        assert!(refuses("idx,s10"));
-        assert!(refuses("idx,renko"));
+    fn idx_only_manifest_kind_accepts_only_idx() {
+        // A combined manifest lists s10/renko under the same date keys and
+        // ShardEntry has no kind field: an idx refresh would drop them.
+        assert!(idx_only_manifest_kind("idx"));
+        assert!(!idx_only_manifest_kind("s10"));
+        assert!(!idx_only_manifest_kind("idx,s10"));
+        assert!(!idx_only_manifest_kind("idx,renko"));
     }
 }
