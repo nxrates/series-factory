@@ -424,10 +424,15 @@ fn run_grid(
                     depth_usd: d,
                     age_ms: 0,
                     quote_px: 1.0,
+                    // One section floor for every leg (no pool-row overrides
+                    // here), so no leg is below_section: the old single
+                    // min_depth semantics.
+                    floor: p.min_depth,
+                    section_floor: p.min_depth,
                 });
             }
         }
-        let c = composite(&views, p.max_age_ms, p.max_dev_bps, p.min_depth);
+        let c = composite(&views, p.max_age_ms, p.max_dev_bps);
         kept_max_age_ms = match &c {
             Some(c) => {
                 // kept legs only: oldest event age among kept
