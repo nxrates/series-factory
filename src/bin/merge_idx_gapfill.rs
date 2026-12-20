@@ -108,7 +108,7 @@ fn residual_holes(
 ) -> Vec<(i64, i64)> {
     let mut holes = vec![];
     let mut prev = day_lo;
-    let mut edge = |prev: i64, ts: i64, holes: &mut Vec<(i64, i64)>| {
+    let edge = |prev: i64, ts: i64, holes: &mut Vec<(i64, i64)>| {
         if ts - prev > max_gap_ms && staging_ts.iter().any(|&t| t > prev && t < ts) {
             holes.push((prev, ts));
         }
