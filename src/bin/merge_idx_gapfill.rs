@@ -301,26 +301,30 @@ mod tests {
     #[test]
     fn residual_holes_only_reports_holes_staging_reached() {
         use mitch::common::message_type;
+        use mitch::header::MitchHeader;
         use mitch::index::Index;
         use mitch::timestamp::from_epoch_ms;
-        let rec = |ms: i64| {
-            let h = mitch::header::MitchHeader::new(message_type::INDEX, 101, from_epoch_ms(ms), 1);
-            IndexRecord::new(h, Index::new(1, 1.0, 1.0, 0, 1, 1, 1, 1, 1, 0))
-        };
-        // Empty merged day: the whole day is one hole, but no staging ts -> ours not.
-        assert!(residual_holes(&[], 0, 86_400_000, &[], 60_000).is_empty());
+        // mitch stamps are relative to its own epoch: use a real 2026 day base.
+        let base = 1_786_320_000_000i64; // 2026-08-10 00:00:00 UTC
+        let rec = |ms: i64| IndexRecord::new(
+            MitchHeader::new(message_type::INDEX, 101, from_epoch_ms(ms), 1),
+            Index::new(1, 1.0, 1.0, 0, 1, 1, 1, 1, 1, 0),
+        );
+        let (lo, hi) = (base, base + 400_000);
+        // Empty merged day: the whole day is one hole, but no staging ts -> not ours.
+        assert!(residual_holes(&[], lo, hi, &[], 60_000).is_empty());
         // A staging row inside the day-wide hole: it is reported.
-        assert_eq!(residual_holes(&[], 0, 400_000, &[50_000], 60_000), vec![(0, 400_000)]);
-        // Rows at 0 and 200_000: holes [0,200_000) and [200_000,400_000).
-        let rows = vec![rec(0), rec(200_000)];
-        assert_eq!(residual_holes(&rows, 0, 400_000, &[50_000], 60_000), vec![(0, 200_000)]);
+        assert_eq!(residual_holes(&[], lo, hi, &[lo + 50_000], 60_000), vec![(lo, hi)]);
+        // Rows at lo and lo+200_000: holes [lo,lo+200_000) and [lo+200_000,hi).
+        let rows = vec![rec(lo), rec(lo + 200_000)];
+        assert_eq!(residual_holes(&rows, lo, hi, &[lo + 50_000], 60_000), vec![(lo, lo + 200_000)]);
         // A staging row in the trailing hole reports that one too.
         assert_eq!(
-            residual_holes(&rows, 0, 400_000, &[50_000, 300_000], 60_000),
-            vec![(0, 200_000), (200_000, 400_000)]
+            residual_holes(&rows, lo, hi, &[lo + 50_000, lo + 300_000], 60_000),
+            vec![(lo, lo + 200_000), (lo + 200_000, hi)]
         );
         // Hole exactly at max_gap is not a residual.
-        assert!(residual_holes(&rows, 0, 260_000, &[50_000], 200_000).is_empty());
+        assert!(residual_holes(&rows, lo, lo + 400_000, &[lo + 50_000], 200_000).is_empty());
     }
 
     #[test]
