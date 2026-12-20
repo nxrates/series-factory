@@ -225,7 +225,7 @@ fn ref_uncovered_steps(ref_rows: &[Row], t_prev: i64, t: i64, tol_ms: i64) -> bo
     let after = ref_rows.partition_point(|r| r.ts < t);
     // Leading edge: nothing at-or-before t_prev.
     if before == 0 {
-        return first.ts - t <= tol_ms;
+        return first.ts - t_prev > tol_ms;
     }
     // Trailing edge: nothing at-or-after t.
     if after == ref_rows.len() {
