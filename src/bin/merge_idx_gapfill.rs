@@ -109,7 +109,7 @@ fn main() -> Result<()> {
     // shards, leaving prod changed and the manifest stale. Read it up front so
     // a refusal leaves prod bytes untouched.
     let mp = manifest_path(&pdir);
-    let mut manifest = if a.commit {
+    let manifest = if a.commit {
         // manifest_path(pdir) is indexes/<id>/manifest.json in the current
         // layout (s10/renko have their own bars/<id>/manifest.json), but a
         // legacy/combined manifest may list every kind in one file. Never
