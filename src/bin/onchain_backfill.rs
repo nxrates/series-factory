@@ -1606,6 +1606,24 @@ mod tests {
     }
 
     #[test]
+    fn sentinel_stops_when_legs_go_stale_midday() {
+        let (_, day0) = day();
+        // Fresh events for the first hour, then nothing: rows while fresh may be
+        // flagged, rows after max_age must not be (checker would excuse them).
+        let ev: Vec<(u64, f64, f64)> = (0..60u64).map(|k| (day0 + k * 60_000, 1.0, 1e6)).collect();
+        let flat = vec![Leg { id: "a".into(), v4: false, hooked: false, quote_sym: "USDC".into(), ev }];
+        let mut p = params();
+        p.hold_cap_ms = 48 * 3_600_000;
+        p.max_age_ms = 120_000;
+        let (r, _) = grid(&flat, &p, day0);
+        let stale_from = day0 + 3_600_000 + 120_000;
+        let flagged_early = r.iter().filter(|x| x.0 < day0 + 3_600_000 && x.1.index.flags & FLAG_HEARTBEAT_SENTINEL != 0).count();
+        let flagged_stale = r.iter().filter(|x| x.0 > stale_from && x.1.index.flags & FLAG_HEARTBEAT_SENTINEL != 0).count();
+        assert!(flagged_early > 0, "fresh held rows should be flagged");
+        assert_eq!(flagged_stale, 0, "stale held rows must never be flagged");
+    }
+
+    #[test]
     fn hold_cap_drops_a_silent_leg() {
         let (_, day0) = day();
         let one = vec![Leg {
