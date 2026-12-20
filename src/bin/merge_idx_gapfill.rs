@@ -185,8 +185,9 @@ mod tests {
 
     #[test]
     fn clip_keeps_staging_only_inside_a_prod_hole() {
-        // Prod heartbeat every 10 s with a 100 s hole (200..300) and edges
-        // [0, 10) / [390, 400). max_gap 60 s: only the 100 s hole qualifies.
+        // Prod heartbeat every 10 s with holes 30..200 (170 s), 210..300
+        // (90 s), 310..390 (80 s) and the edges [0, 10) / [390, 400). max_gap
+        // 60 s: every one of them qualifies.
         let p = prod(&[10, 20, 30, 200, 210, 300, 310, 390]);
         let stag: Vec<(i64, &str)> = (0..400).step_by(10).map(|t| (t, "s")).collect();
         let (kept, dropped) = clip_staging_to_prod_holes(&p, stag.clone(), 0, 400, 60_000);
