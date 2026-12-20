@@ -185,22 +185,22 @@ mod tests {
 
     #[test]
     fn clip_keeps_staging_only_inside_a_prod_hole() {
-        // Prod heartbeat every 10 s with holes 30..200 (170 s), 210..300
-        // (90 s), 310..390 (80 s) and the edges [0, 10) / [390, 400). max_gap
-        // 60 s: every one of them qualifies.
-        let p = prod(&[10, 20, 30, 200, 210, 300, 310, 390]);
-        let stag: Vec<(i64, &str)> = (0..400).step_by(10).map(|t| (t, "s")).collect();
-        let (kept, dropped) = clip_staging_to_prod_holes(&p, stag.clone(), 0, 400, 60_000);
+        // Prod every 10 s with holes 30..200 (170 s), 210..300 (90 s),
+        // 310..390 (80 s) and edges [0, 10) / [390, 400). max_gap 60 s:
+        // every one of them qualifies.
+        let p = prod(&[10_000, 20_000, 30_000, 200_000, 210_000, 300_000, 310_000, 390_000]);
+        let stag: Vec<(i64, &str)> = (0..400).map(|k| (k * 1000, "s")).collect();
+        let (kept, dropped) = clip_staging_to_prod_holes(&p, stag.clone(), 0, 400_000, 60_000);
         assert_eq!(dropped, stag.len() - kept.len());
         let kept_ts: Vec<i64> = kept.iter().map(|(t, _)| *t).collect();
         // never on a prod ts, and only inside a hole > max_gap
         assert!(kept_ts.iter().all(|t| !p.contains(t)));
-        assert!(kept_ts.iter().all(|&t| (t > 30 && t < 200) || (t > 200 && t < 300) || (t > 310 && t < 390)), "{kept_ts:?}");
-        assert!(kept_ts.contains(&270));
-        // 30..200 is a 170 s hole -> kept
-        assert!(kept_ts.contains(&150));
-        // 320..390 is a 70 s hole -> kept
-        assert!(kept_ts.contains(&350));
+        assert!(kept_ts.iter().all(|&t| (t > 30_000 && t < 200_000) || (t > 210_000 && t < 300_000) || (t > 310_000 && t < 390_000)), "{kept_ts:?}");
+        for t in [40_000, 270_000, 350_000] {
+            assert!(kept_ts.contains(&t), "{t} in a large hole: {kept_ts:?}");
+        }
+        // a 10 s hole (the spacing) is not filled
+        assert!(!kept_ts.contains(&15_000));
     }
 
     #[test]
