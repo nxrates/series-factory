@@ -42,9 +42,14 @@
 # Prod shards are snapshotted per day under $OUT/.prod-snapshot/$ID/<day>.idx
 # plus manifest.json, before the merge. Files the merge CREATES (no pre-merge
 # copy: a new day, a new asset dir, a new manifest) are listed in
-# $OUT/.prod-created-$ID.txt by diffing the dir listing before/after the merge.
+# $OUT/.prod-created-$ID.txt BEFORE the merge (preview days and manifest absent
+# from prod, fsync'd, so an interrupted run still lists them) and cross-checked
+# by diffing the dir listing after it.
 # A merge or prod-check failure prints the restore commands (cp for snapshots,
-# rm for created files); it does NOT restore for you: prod is already written.
+# rm for created shards, then merge-idx-gapfill --refresh-manifest); it does NOT
+# restore for you: prod is already written. manifest.json is never copied back:
+# the live writer upserts it at every day rotation, so the snapshot copy goes
+# stale; it is kept as a forensic copy only.
 # WBTC: BLOCKED here. The WBTC/USD leg is not a stored pool_legs composite, so
 # there is no WBTC asset to stage; its basis CSV is regenerated from the
 # backfilled .idx afterwards (run-order step 7) and cannot be produced by this
@@ -103,20 +108,32 @@ assert int(j.get("jumps_over_k",0) or 0)==0, f"{label} {asset}: jumps_over_k={j.
 assert r.get("ok") is True, f"{label} {asset}: ok != true: {json.dumps(r)[:800]}"
 PY
 }
-restore_hint() { # snap-dir prod-dir created-list
-  local snap="$1" dest="$2" created="$3" f any=0
+restore_hint() { # snap-dir prod-dir created-list ticker-id
+  local snap="$1" dest="$2" created="$3" id="$4" f any=0
   echo "restore (whole-day revert to the first snapshot; re-merges of those days are lost):"
   shopt -s nullglob
   if [[ -d "$snap" ]]; then
     for f in "$snap"/*.idx; do echo "  cp -p $f $dest/"; any=1; done
-    [[ -f "$snap/manifest.json" ]] && { echo "  cp -p $snap/manifest.json $dest/"; any=1; }
   fi
   shopt -u nullglob
-  if [[ -s "$created" ]]; then
+  if grep -q '\.idx$' "$created" 2>/dev/null; then
     echo "  # created by a merge (no pre-merge copy): delete to revert"
-    while IFS= read -r f; do [[ -n "$f" ]] && { echo "  rm -f $dest/$f"; any=1; }; done < "$created"
+    while IFS= read -r f; do [[ "$f" == *.idx ]] && { echo "  rm -f $dest/$f"; any=1; }; done < "$created"
+  fi
+  if (( any )); then
+    # Never cp the snapshot manifest back: the live writer upserted days into
+    # the prod one since. Rebuild it from disk (drops rm'd days, re-hashes cp'd).
+    echo "  # then rebuild manifest.json from the shards on disk (keeps live-writer days):"
+    echo "  merge-idx-gapfill --data-root $DATA --staging-root $OUT --ticker-id $id --from $FROM --to $TO --refresh-manifest"
+    [[ -f "$snap/manifest.json" ]] && echo "  # $snap/manifest.json is a forensic copy only: do not cp it back"
   fi
   (( any )) || echo "  nothing to restore (no prod file before the merge, none created)"
+}
+fsync_file() { # path: data + parent dir durable before the prod write
+  python3 -c 'import os,sys
+p=sys.argv[1]
+for q in (p, os.path.dirname(os.path.abspath(p))):
+    fd=os.open(q, os.O_RDONLY); os.fsync(fd); os.close(fd)' "$1"
 }
 prod_files() { # dir -> basenames of its .idx shards and manifest.json, one per line
   local f
@@ -204,8 +221,20 @@ PY
   while IFS= read -r b; do
     grep -qxF "$b" "$CREATED" || [[ -e "$SNAP/$b" ]] || { echo "snapshot MISSING $b for $A ($ID): refusing to merge without a backup" >&2; exit 1; }
   done < "$PRE"
-  restore_hint "$SNAP" "$PDIR" "$CREATED"
-  record_created() {
+  # Record what the merge WILL create before it runs: an interrupt (SIGINT,
+  # SIGHUP, dropped ssh) mid-merge skips record_created, and a re-run would
+  # then snapshot that merge output as if it were pristine. Preview days =
+  # post-merge days; those absent from prod are new shards; so is a manifest.
+  shopt -s nullglob
+  for f in "$PREVIEW/indexes/$ID"/*.idx; do
+    b=$(basename "$f")
+    grep -qxF "$b" "$PRE" || grep -qxF "$b" "$CREATED" || echo "$b" >> "$CREATED"
+  done
+  shopt -u nullglob
+  grep -qxF manifest.json "$PRE" || grep -qxF manifest.json "$CREATED" || echo manifest.json >> "$CREATED"
+  fsync_file "$CREATED"
+  restore_hint "$SNAP" "$PDIR" "$CREATED" "$ID"
+  record_created() { # cross-check: anything else the merge created
     local b
     while IFS= read -r b; do
       grep -qxF "$b" "$PRE" || grep -qxF "$b" "$CREATED" || echo "$b" >> "$CREATED"
@@ -216,7 +245,7 @@ PY
   record_created
   if (( rc != 0 )); then
     echo "merge FAILED for $A (rc=$rc): prod may be PARTLY written" >&2
-    restore_hint "$SNAP" "$PDIR" "$CREATED" >&2
+    restore_hint "$SNAP" "$PDIR" "$CREATED" "$ID" >&2
     exit 1
   fi
   echo "   continuity-check prod $A ($ID)"
@@ -224,7 +253,7 @@ PY
   if (( rc != 0 )) || ! assert_jump_ok "$TMPD/continuity-${A}-prod.json" "$A" prod; then
     echo "prod check FAILED for $A after merge (continuity-check rc=$rc): prod is WRITTEN" >&2
     cat "$TMPD/continuity-${A}-prod.json" >&2
-    restore_hint "$SNAP" "$PDIR" "$CREATED" >&2
+    restore_hint "$SNAP" "$PDIR" "$CREATED" "$ID" >&2
     exit 1
   fi
 done

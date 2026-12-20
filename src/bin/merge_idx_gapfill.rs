@@ -32,16 +32,24 @@
 //! the disk listing (written only when it differs), so a run killed after its
 //! shard writes is healed by the next run even when that run writes nothing.
 //!
+//! `--refresh-manifest` (restore aid, no shard write): rebuild manifest.json
+//! from the idx shards on disk under the writer lock, dropping entries whose
+//! shard is gone (a restore `rm`) and re-hashing the rest (a restore `cp`).
+//! Entries the live writer upserted since the backfill are kept, unlike a
+//! copy of the pre-merge manifest. `--staging-root/--from/--to` are ignored.
+//!
 //! ```text
 //! merge-idx-gapfill --data-root /data --staging-root /staging --ticker-id <id> \
 //!   --from 2026-12-01 --to 2026-12-17 [--preview-root /staging/.merge-preview/<id>] [--commit]
+//! merge-idx-gapfill --data-root /data --staging-root /staging --ticker-id <id> \
+//!   --from 2026-12-01 --to 2026-12-17 --refresh-manifest
 //! ```
 use anyhow::{bail, Context, Result};
 use chrono::NaiveDate;
 use clap::Parser;
 use nxr_sdk::ipc::record::IndexRecord;
 use nxr_sdk::shard::{
-    day_start_ms, idx_dir, list_shards, manifest_path, read_manifest, read_shard_aligned,
+    date_stem, day_start_ms, idx_dir, list_shards, manifest_path, read_manifest, read_shard_aligned,
     shard_path, write_manifest, write_shard_atomic, Manifest, ShardRecord, MS_PER_DAY,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,6 +72,8 @@ struct Args {
     /// Dry run: write the post-merge state of every day here (to run
     /// continuity-check on). With --commit: refuse unless it still matches.
     #[arg(long)] preview_root: Option<PathBuf>,
+    /// Restore aid: only rebuild manifest.json from the idx shards on disk.
+    #[arg(long)] refresh_manifest: bool,
 }
 
 fn day_start(d: NaiveDate) -> u64 { day_start_ms(d) as u64 }
@@ -150,8 +160,48 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Drop manifest entries whose shard is not on disk (refresh_kind keeps
+/// them) and reset first/last ts from what is left. Returns dropped dates.
+fn prune_missing(m: &mut Manifest, on_disk: &BTreeSet<String>) -> Vec<String> {
+    let dropped: Vec<String> = m.shards.iter().filter(|s| !on_disk.contains(&s.date)).map(|s| s.date.clone()).collect();
+    m.shards.retain(|s| on_disk.contains(&s.date));
+    m.first_ts = m.shards.first().map_or(i64::MAX, |s| s.first_ts);
+    m.last_ts = m.shards.last().map_or(i64::MIN, |s| s.last_ts);
+    dropped
+}
+
+/// `--refresh-manifest`: manifest.json := the idx shards on disk, nothing else.
+fn refresh_manifest_only(data_root: &Path, ticker_id: u64) -> Result<()> {
+    let pdir = idx_dir(data_root, ticker_id);
+    let mp = manifest_path(&pdir);
+    if !mp.exists() {
+        eprintln!("merge_idx_gapfill: no manifest at {}; nothing to refresh", mp.display());
+        return Ok(());
+    }
+    let _lock = nxr_sdk::shard::acquire_idx_writer_lock(&pdir).context("prod writer lock held")?;
+    let mut m = read_manifest(&mp)?.with_context(|| format!("{} vanished", mp.display()))?;
+    if !idx_only_manifest_kind(&m.kind) {
+        bail!("{}: manifest kind {:?} lists a non-idx kind; refusing to refresh idx over it", mp.display(), m.kind);
+    }
+    let (before, old) = (m.shards.len(), manifest_key(&m));
+    let on_disk: BTreeSet<String> = list_shards(&pdir, "idx")?.iter().map(|(d, _)| date_stem(*d)).collect();
+    let dropped = prune_missing(&mut m, &on_disk);
+    m.refresh_kind::<IndexRecord>(&pdir, "idx")?;
+    let written = manifest_key(&m) != old;
+    if written { write_manifest(&mp, &m)?; }
+    println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+        "ticker_id": ticker_id, "refresh_manifest": true, "written": written,
+        "entries_before": before, "entries_after": m.shards.len(), "dropped": dropped,
+    }))?);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let a = Args::parse();
+    if a.refresh_manifest {
+        if a.commit || a.preview_root.is_some() { bail!("--refresh-manifest takes no --commit or --preview-root"); }
+        return refresh_manifest_only(&a.data_root, a.ticker_id);
+    }
     let today = chrono::Utc::now().date_naive();
     if a.to >= today { bail!("--to {} must be before today {today} (live tail is not ours)", a.to); }
     if a.from > a.to { bail!("--from after --to"); }
@@ -326,8 +376,22 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clip_staging_to_prod_holes, idx_only_manifest_kind, merge_prod_wins, range_holes};
+    use super::{clip_staging_to_prod_holes, idx_only_manifest_kind, merge_prod_wins, prune_missing, range_holes};
+    use nxr_sdk::shard::{Manifest, ShardEntry};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn prune_missing_drops_removed_days_and_keeps_live_ones() {
+        let e = |d: &str, f: i64, l: i64| ShardEntry { date: d.into(), first_ts: f, last_ts: l, n_records: 1, size_bytes: 1, sha256: String::new() };
+        let mut m = Manifest::new("7".into(), 7, "idx");
+        m.shards = vec![e("2026-08-10", 10, 19), e("2026-08-11", 20, 29), e("2026-08-12", 30, 39)];
+        let disk: BTreeSet<String> = ["2026-08-10", "2026-08-12"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(prune_missing(&mut m, &disk), vec!["2026-08-11".to_string()]);
+        assert_eq!(m.shards.iter().map(|s| s.date.as_str()).collect::<Vec<_>>(), ["2026-08-10", "2026-08-12"]);
+        assert_eq!((m.first_ts, m.last_ts), (10, 39));
+        assert!(prune_missing(&mut m, &BTreeSet::new()).len() == 2 && m.shards.is_empty());
+        assert_eq!((m.first_ts, m.last_ts), (i64::MAX, i64::MIN));
+    }
 
     #[test]
     fn prod_wins_on_ts_collision_and_counts_skipped_staging() {
