@@ -23,7 +23,7 @@
 #   HYPERSYNC_API_KEY=... scripts/backfill-manifest-1218.sh \
 #     --config /path/config.yml --out-root /staging/bf1218 --data-root /data \
 #     --from 2026-12-01 --to 2026-12-17 --commit [--assets GHO,AUSD,...] \
-#     --ref-map refmap.txt [--curve-only-ticker <id>]... (repeatable; curve-only
+#     --ref-map refmap.txt [--force] [--curve-only-ticker <id>]... (repeatable; curve-only
 #     assets CRVUSD/USDTB/USDAT — pass each resolved id; see GAP-MANIFEST
 #     families.pool_legs.assets curve_only flags. Only USDAT shows 60-300s gaps
 #     in the audit, but all three get the 300s allowance when listed.)
@@ -31,18 +31,24 @@
 # snapshot prod shards -> merge-idx-gapfill --commit (fills ONLY prod holes >
 # --max-gap-ms, never interleaving with live rows) -> continuity-check (prod).
 # Any check failure aborts with the failing asset named.
+# --force is passed to onchain-backfill (re-stage over existing staging shards,
+# sidecar and manifest): needed to re-run after a staging check failure, since
+# staging is otherwise refused as already written (onchain_backfill.rs precheck).
+# Prod shards are snapshotted per day under $OUT/.prod-snapshot/$ID/<day>.idx
+# plus manifest.json, before the merge; a prod-check failure prints the restore
+# command (it does NOT restore for you: prod is already written).
 # WBTC: BLOCKED here. The WBTC/USD leg is not a stored pool_legs composite, so
 # there is no WBTC asset to stage; its basis CSV is regenerated from the
 # backfilled .idx afterwards (run-order step 7) and cannot be produced by this
 # script.
 set -euo pipefail
-CONFIG=""; OUT=""; DATA=""; FROM=""; TO=""; DRY=1; COMMIT=0; REF_ID=""; REF_MAP=""; CURVE_IDS=()
+CONFIG=""; OUT=""; DATA=""; FROM=""; TO=""; DRY=1; COMMIT=0; REF_ID=""; REF_MAP=""; CURVE_IDS=(); FORCE=0
 ASSETS="GHO,AUSD,CBBTC,CRVUSD,USDTB,WEETH,FRXUSD,WSTETH,OUSD,SYRUPUSDC,MUSD,USDAT,DOLA"
 while [[ $# -gt 0 ]]; do case "$1" in
   --config) CONFIG="$2"; shift 2;; --out-root) OUT="$2"; shift 2;; --data-root) DATA="$2"; shift 2;;
   --from) FROM="$2"; shift 2;; --to) TO="$2"; shift 2;;
   --ref-ticker-id) REF_ID="$2"; shift 2;; --ref-map) REF_MAP="$2"; shift 2;;
-  --curve-only-ticker) CURVE_IDS+=("$2"); shift 2;;
+  --curve-only-ticker) CURVE_IDS+=("$2"); shift 2;; --force) FORCE=1; shift;;
   --dry-run) DRY=1; shift;; --commit) COMMIT=1; DRY=0; shift;;
   --assets) ASSETS="$2"; shift 2;; *) echo "unknown arg $1" >&2; exit 2;; esac; done
 [[ -n "$CONFIG" && -n "$OUT" ]] || { echo "--config and --out-root required" >&2; exit 2; }
@@ -102,8 +108,11 @@ for A in "${LIST[@]}"; do
   [[ "$ID" =~ ^[1-9][0-9]*$ ]] || { echo "bad ticker id for $A: $ID" >&2; exit 1; }
   REF=$(ref_for_id "$ID" "$A") || { echo "--commit: no nonzero reference for $A (id $ID) in $REF_MAP" >&2; exit 1; }
   [[ "$REF" =~ ^[1-9][0-9]*$ ]] || { echo "bad ref id for $A: $REF" >&2; exit 1; }
+  # continuity-check only special-cases ref_root==data_root && ref_id==id; here the
+  # ref root is always $DATA, so REF==ID makes the jump check a self-comparison.
+  [[ "$REF" != "$ID" ]] || { echo "--commit: ref id $REF equals ticker id $ID for $A (self-comparison); fix $REF_MAP" >&2; exit 1; }
   echo "   ticker_id=$ID ref_ticker_id=$REF"
-  onchain-backfill --config "$CONFIG" --asset "$A" --from "$FROM" --to "$TO" --out-root "$OUT"
+  onchain-backfill --config "$CONFIG" --asset "$A" --from "$FROM" --to "$TO" --out-root "$OUT" $( (( FORCE )) && echo --force )
   # Staged-day set from the sidecar: days with no staged rows are tolerated only there.
   ALLOW="$OUT/.allow-days-${A}.txt"
   python3 - "$OUT/onchain-backfill.${A}.json" "$ALLOW" << 'PY'
@@ -120,32 +129,45 @@ PY
     cat "$TMPD/continuity-${A}-staging.json" >&2; exit 1
   fi
   echo "   snapshot prod shards $A ($ID)"
-  # merge rewrites the prod shard in place (no backup): copy it ONCE first.
-  # A failed copy is fatal (no silent backup-less merge), and a re-run keeps
-  # the pristine snapshot instead of overwriting it with already-merged shards.
+  # merge rewrites the prod shard in place (no backup): copy each day ONCE, per
+  # day, plus the manifest. A re-run with a WIDER range snapshots the new days
+  # and KEEPS the existing per-day copies (pristine: they are the pre-merge
+  # bytes of the first run that touched that day). A copy failure leaves no
+  # partial snapshot dir: copies go to $SNAP.tmp, renamed only on success.
+  # NOTE: a kept day is the state at its first snapshot, not at the start of
+  # this run: restoring it also reverts any later successful merge of that day.
   SNAP="$OUT/.prod-snapshot/$ID"
   if [[ -d "$DATA/indexes/$ID" ]]; then
-    if [[ -d "$SNAP" ]] && [[ -n "$(ls -A "$SNAP" 2>/dev/null)" ]]; then
-      echo "   snapshot $SNAP exists: keeping it (pristine)"
-    else
-      rm -rf "$SNAP"
-      mkdir -p "$SNAP"
-      shopt -s nullglob
-      for f in "$DATA"/indexes/"$ID"/*.idx; do
-        cp -p "$f" "$SNAP"/ || { echo "snapshot copy FAILED for $A: $f" >&2; exit 1; }
-      done
-      shopt -u nullglob
-      if [[ -z "$(ls -A "$SNAP" 2>/dev/null)" ]]; then
-        echo "snapshot EMPTY for $A ($ID): refusing to merge without a backup" >&2; exit 1
-      fi
+    mkdir -p "$SNAP"
+    shopt -s nullglob
+    for f in "$DATA"/indexes/"$ID"/*.idx; do
+      b="$(basename "$f")"
+      [[ -e "$SNAP/$b" ]] && continue   # first snapshot wins (pristine)
+      rm -rf "$SNAP.tmp"; mkdir -p "$SNAP.tmp"
+      cp -p "$f" "$SNAP.tmp/$b" || { rm -rf "$SNAP.tmp"; echo "snapshot copy FAILED for $A: $f" >&2; exit 1; }
+      mv "$SNAP.tmp/$b" "$SNAP/$b"
+    done
+    mf="$DATA/indexes/$ID/manifest.json"
+    if [[ -f "$mf" && ! -e "$SNAP/manifest.json" ]]; then
+      rm -rf "$SNAP.tmp"; mkdir -p "$SNAP.tmp"
+      cp -p "$mf" "$SNAP.tmp/manifest.json" || { rm -rf "$SNAP.tmp"; echo "snapshot copy FAILED for $A: $mf" >&2; exit 1; }
+      mv "$SNAP.tmp/manifest.json" "$SNAP/manifest.json"
     fi
+    rm -rf "$SNAP.tmp"
+    shopt -u nullglob
+    if [[ -z "$(ls -A "$SNAP" 2>/dev/null)" ]]; then
+      echo "snapshot EMPTY for $A ($ID): refusing to merge without a backup" >&2; exit 1
+    fi
+    echo "   restore would be: cp -p $SNAP/*.idx $DATA/indexes/$ID/ && cp -p $SNAP/manifest.json $DATA/indexes/$ID/"
   fi
   echo "   merge $A ($ID)"
   merge-idx-gapfill --data-root "$DATA" --staging-root "$OUT" --ticker-id "$ID" --from "$FROM" --to "$TO" --max-gap-ms "${MAX_GAP_MS:-60000}" --commit
   echo "   continuity-check prod $A ($ID)"
   rc=0; check_series "$DATA" "$ID" "$REF" "" > "$TMPD/continuity-${A}-prod.json" || rc=$?
   if (( rc != 0 )) || ! assert_jump_ok "$TMPD/continuity-${A}-prod.json" "$A" prod; then
-    echo "prod check FAILED for $A after merge (continuity-check rc=$rc)" >&2
-    cat "$TMPD/continuity-${A}-prod.json" >&2; exit 1
+    echo "prod check FAILED for $A after merge (continuity-check rc=$rc): prod is WRITTEN" >&2
+    cat "$TMPD/continuity-${A}-prod.json" >&2
+    echo "restore: cp -p $SNAP/*.idx $DATA/indexes/$ID/ && cp -p $SNAP/manifest.json $DATA/indexes/$ID/" >&2
+    exit 1
   fi
 done

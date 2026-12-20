@@ -94,6 +94,34 @@ fn clip_staging_to_prod_holes<T>(
     (kept, dropped)
 }
 
+/// Holes still wider than `max_gap_ms` after a merge where `staging_ts` had a
+/// row inside the hole: staged rows were sparse or missing there. A hole no
+/// staging row ever reached (e.g. a trailing hole past the staged range) is not
+/// reported: the merge cannot fill what staging never covered. `rows` must be
+/// ts-sorted.
+fn residual_holes(
+    rows: &[IndexRecord],
+    day_lo: i64,
+    day_hi: i64,
+    staging_ts: &[i64],
+    max_gap_ms: i64,
+) -> Vec<(i64, i64)> {
+    let mut holes = vec![];
+    let mut prev = day_lo;
+    let mut edge = |prev: i64, ts: i64, holes: &mut Vec<(i64, i64)>| {
+        if ts - prev > max_gap_ms && staging_ts.iter().any(|&t| t > prev && t < ts) {
+            holes.push((prev, ts));
+        }
+    };
+    for r in rows {
+        let ts = r.shard_ts_ms();
+        edge(prev, ts, &mut holes);
+        prev = prev.max(ts);
+    }
+    edge(prev, day_hi, &mut holes);
+    holes
+}
+
 fn main() -> Result<()> {
     let a = Args::parse();
     let today = chrono::Utc::now().date_naive();
@@ -127,8 +155,14 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    struct DayPlan { pp: PathBuf, merged: Vec<IndexRecord>, kept: usize }
+    let mut plans: Vec<DayPlan> = vec![];
+    let mut residual: Vec<String> = vec![];
     let mut report = vec![];
     let mut d = a.from;
+    // Pass 1: read and validate every day BEFORE the first prod write. A corrupt
+    // or unreadable shard on a later day must not leave earlier days rewritten
+    // with a stale manifest (the manifest is refreshed only after the loop).
     while d <= a.to {
         let (lo, hi) = (day_start(d), day_start(d) + MS_PER_DAY as u64);
         let pp = shard_path(&pdir, d, "idx");
@@ -143,19 +177,40 @@ fn main() -> Result<()> {
         let (prod_n, stag_n) = (prod.len(), stag.len());
         let prod_ts: std::collections::BTreeSet<i64> = prod.iter().map(|(ts, _)| *ts).collect();
         let collisions = stag.iter().filter(|(ts, _)| prod_ts.contains(ts)).count();
+        let stag_ts: Vec<i64> = stag.iter().map(|(ts, _)| *ts).collect();
         let (stag, outside_holes) = clip_staging_to_prod_holes(&prod_ts, stag, lo as i64, hi as i64, a.max_gap_ms);
+        let kept = stag.len();
         // Staging is clipped to prod holes, so no ts can collide here; the
         // collision count above is the one reported.
         let (by_ts, _) = merge_prod_wins(prod, stag);
         let merged: Vec<IndexRecord> = by_ts.into_values().collect();
-        report.push(serde_json::json!({"date": d.to_string(), "prod_rows": prod_n, "staging_rows": stag_n, "staging_outside_holes": outside_holes, "collisions_prod_wins": collisions, "merged_rows": merged.len()}));
-        if a.commit && !merged.is_empty() {
-            std::fs::create_dir_all(&pdir)?;
-            write_shard_atomic(&pp, bytemuck::cast_slice(&merged))?;
+        let residual_holes = residual_holes(&merged, lo as i64, hi as i64, &stag_ts, a.max_gap_ms);
+        if a.commit && !residual_holes.is_empty() {
+            residual.push(format!("{d} {:?}", residual_holes));
         }
+        report.push(serde_json::json!({"date": d.to_string(), "prod_rows": prod_n, "staging_rows": stag_n, "staging_outside_holes": outside_holes, "collisions_prod_wins": collisions, "merged_rows": merged.len(), "residual_holes": residual_holes}));
+        plans.push(DayPlan { pp, merged, kept });
         d = d.succ_opt().ok_or_else(|| anyhow::anyhow!("date overflow"))?;
     }
-    if let Some(mut m) = manifest {
+    // A hole that staging rows were inside but that is still wider than
+    // max_gap means staging was sparse or missing: fail before any prod write
+    // instead of reporting success and leaning on the shell continuity-check.
+    if a.commit && !residual.is_empty() {
+        bail!("--commit: holes wider than {} ms remain after merge on {} (staging sparse or missing); prod not written", a.max_gap_ms, residual.join("; "));
+    }
+    // Pass 2: write only days that actually gained staging rows. A merge that
+    // keeps none (every staging row outside a prod hole) must not rewrite prod,
+    // even though the merged set (filtered/re-deduped prod) may differ in bytes.
+    let mut wrote_any = false;
+    for p in &plans {
+        if a.commit && p.kept > 0 {
+            std::fs::create_dir_all(&pdir)?;
+            write_shard_atomic(&p.pp, bytemuck::cast_slice(&p.merged))?;
+            wrote_any = true;
+        }
+    }
+    // Nothing written: leave the manifest untouched too (no prod mutation at all).
+    if let (Some(mut m), true) = (manifest, wrote_any) {
         let before = m.shards.len();
         m.refresh_kind::<IndexRecord>(&pdir, "idx")?;
         eprintln!("merge_idx_gapfill: manifest entries before={before} after={}", m.shards.len());
@@ -170,7 +225,8 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clip_staging_to_prod_holes, merge_prod_wins};
+    use super::{clip_staging_to_prod_holes, merge_prod_wins, residual_holes};
+    use nxr_sdk::ipc::record::IndexRecord;
     use std::collections::BTreeSet;
 
     #[test]
@@ -240,6 +296,31 @@ mod tests {
         let p = prod(&[0, 61_000]);
         let (kept, _) = clip_staging_to_prod_holes(&p, vec![(30_000, "s")], 0, 120_000, 60_000);
         assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn residual_holes_only_reports_holes_staging_reached() {
+        use mitch::common::message_type;
+        use mitch::index::Index;
+        use mitch::timestamp::from_epoch_ms;
+        let rec = |ms: i64| {
+            let h = mitch::header::MitchHeader::new(message_type::INDEX, 101, from_epoch_ms(ms), 1);
+            IndexRecord::new(h, Index::new(1, 1.0, 1.0, 0, 1, 1, 1, 1, 1, 0))
+        };
+        // Empty merged day: the whole day is one hole, but no staging ts -> ours not.
+        assert!(residual_holes(&[], 0, 86_400_000, &[], 60_000).is_empty());
+        // A staging row inside the day-wide hole: it is reported.
+        assert_eq!(residual_holes(&[], 0, 400_000, &[50_000], 60_000), vec![(0, 400_000)]);
+        // Rows at 0 and 200_000: holes [0,200_000) and [200_000,400_000).
+        let rows = vec![rec(0), rec(200_000)];
+        assert_eq!(residual_holes(&rows, 0, 400_000, &[50_000], 60_000), vec![(0, 200_000)]);
+        // A staging row in the trailing hole reports that one too.
+        assert_eq!(
+            residual_holes(&rows, 0, 400_000, &[50_000, 300_000], 60_000),
+            vec![(0, 200_000), (200_000, 400_000)]
+        );
+        // Hole exactly at max_gap is not a residual.
+        assert!(residual_holes(&rows, 0, 260_000, &[50_000], 200_000).is_empty());
     }
 
     #[test]
