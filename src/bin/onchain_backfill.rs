@@ -1916,7 +1916,8 @@ mod tests {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config.yml");
         let Ok(sec) = load_section(&p) else { return };
         // Eligible = V3|V4|Curve, non-SVM, no via-chain (counts from config.yml at 12-18; update when pools change).
-        for (asset, n) in [("MUSD",2),("SYRUPUSDC",2),("USDAT",2),("GHO",4),("AUSD",3),("CBBTC",21),("USDTB",1),("CRVUSD",2),("DOLA",2),("FRXUSD",4),("OUSD",2),("WEETH",5),("WSTETH",6)] {
+        // OUSD 1: nx-rates main holds the Base v4 pool 1609 (commented out 12-13, cfg 51395e6b).
+        for (asset, n) in [("MUSD",2),("SYRUPUSDC",2),("USDAT",2),("GHO",4),("AUSD",3),("CBBTC",21),("USDTB",1),("CRVUSD",2),("DOLA",2),("FRXUSD",4),("OUSD",1),("WEETH",5),("WSTETH",6)] {
             let c = sec.pools.iter().filter(|x| {
                 x.asset.eq_ignore_ascii_case(asset)
                     && matches!(x.kind, PoolKind::V3 | PoolKind::V4 | PoolKind::Curve)
