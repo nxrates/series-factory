@@ -236,3 +236,40 @@ fn s10_does_not_rewrite_a_fresh_day_between_stale_days() {
     );
     assert_eq!(before, after, "the fresh middle day was rewritten");
 }
+
+/// A combined (non-idx) manifest must abort merge-idx-gapfill BEFORE any prod
+/// write: the prod shard bytes stay unchanged and the manifest is not touched.
+#[test]
+fn merge_idx_gapfill_refuses_combined_manifest_without_writing() {
+    use nxr_sdk::shard::{idx_dir, manifest_path, shard_path, write_manifest, Manifest};
+    let r = root("gapfill-manifest");
+    let id = 4242u64;
+    let day: chrono::NaiveDate = "2026-08-10".parse().unwrap();
+    let pdir = idx_dir(&r, id);
+    std::fs::create_dir_all(&pdir).unwrap();
+    let pp = shard_path(&pdir, day, "idx");
+    let prod: Vec<IndexRecord> = (0..10).map(|k| idx_record(D10 + k * 60_000)).collect();
+    std::fs::write(&pp, bytemuck::cast_slice(&prod)).unwrap();
+    let before = std::fs::read(&pp).unwrap();
+    let mp = manifest_path(&pdir);
+    write_manifest(&mp, &Manifest::new(id.to_string(), id, "idx,s10")).unwrap();
+    let man_before = std::fs::read(&mp).unwrap();
+    let sdir = idx_dir(&r.join("staging"), id);
+    std::fs::create_dir_all(&sdir).unwrap();
+    let stag: Vec<IndexRecord> = (0..10).map(|k| idx_record(D10 + k * 60_000 + 30_000)).collect();
+    std::fs::write(shard_path(&sdir, day, "idx"), bytemuck::cast_slice(&stag)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_merge-idx-gapfill"))
+        .args([
+            "--data-root", r.to_str().unwrap(),
+            "--staging-root", r.join("staging").to_str().unwrap(),
+            "--ticker-id", &id.to_string(),
+            "--from", "2026-08-10", "--to", "2026-08-10",
+            "--commit",
+        ])
+        .output()
+        .expect("run merge-idx-gapfill");
+    assert!(!out.status.success(), "combined manifest must abort: {out:?}");
+    assert_eq!(std::fs::read(&pp).unwrap(), before, "prod shard bytes must be unchanged");
+    assert_eq!(std::fs::read(&mp).unwrap(), man_before, "manifest must be unchanged");
+    let _ = std::fs::remove_dir_all(&r);
+}

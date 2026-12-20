@@ -33,8 +33,8 @@ Proxy top-up (owner): webshare >=250 GB plan (entry 1 TB fine); decodo 500 GB. P
    12-20 so 12-18 and 12-19 are backfillable (`--to 2026-12-19`). Live collectors own only today;
    merge fills ONLY prod holes > max_gap, so staged rows never interleave with the live tail.
    Snapshots of prod shards are taken before each merge (no in-place backup otherwise).
+6. ref_idx_200ms 6 stopped feeds: regenerate from repaired .idx via /v1/idx path (not HyperSync).
+   ref_marks CMC/CG + PYUSD stop: NOT chain history — config/proxy fix, cannot backfill.
 7. WBTC basis: BLOCKED. WBTC/USD is not a stored pool_legs composite, so no tool here stages it;
    the basis CSV can only be regenerated after a WBTC/USD .idx backfill exists. Do not run step 7
    expecting this script to produce it.
-6. ref_idx_200ms 6 stopped feeds: regenerate from repaired .idx via /v1/idx path (not HyperSync).
-   ref_marks CMC/CG + PYUSD stop: NOT chain history — config/proxy fix, cannot backfill.

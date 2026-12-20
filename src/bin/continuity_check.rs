@@ -214,24 +214,40 @@ fn sigma_from_reference(rows: &[Row], step_ms: u64, start: i64, end: i64, tol_ms
 }
 
 /// True when the reference does not cover the interval `[t_prev, t]` within
-/// `tol_ms`: the hole spanning the step (between the last row at-or-before
-/// `t_prev` and the first row at-or-after `t`) must be <= tol. A truncated ref
-/// otherwise carries its last mid flat via mid_at and silently weakens the
-/// jump guard (MF-2); a hole of 60-120 s with a 60 s step must not slip.
+/// `tol_ms`: every gap between consecutive ref rows inside `[t_prev, t]` must
+/// be <= tol. A truncated ref otherwise carries its last mid flat via mid_at
+/// and silently weakens the jump guard (MF-2); a hole of 60-120 s with a 60 s
+/// step must not slip. Measuring only the span from the last row at-or-before
+/// `t_prev` to the first row at-or-after `t` flagged every step whenever ref
+/// rows were not exactly on the step grid (off-grid live stamps), and a ref
+/// that ended between the two endpoints slipped through.
 fn ref_uncovered_steps(ref_rows: &[Row], t_prev: i64, t: i64, tol_ms: i64) -> bool {
     let Some(first) = ref_rows.first() else { return true };
-    let Some(last) = ref_rows.last() else { return true };
     let before = ref_rows.partition_point(|r| r.ts <= t_prev);
     let after = ref_rows.partition_point(|r| r.ts < t);
-    // Leading edge: nothing at-or-before t_prev.
-    if before == 0 {
-        return first.ts - t_prev > tol_ms;
+    // Leading edge: nothing at-or-before t_prev -> the first row must be
+    // within tol after t_prev.
+    if before == 0 && first.ts - t_prev > tol_ms {
+        return true;
     }
-    // Trailing edge: nothing at-or-after t.
-    if after == ref_rows.len() {
-        return last.ts < t_prev || t_prev - last.ts > tol_ms;
+    // Largest consecutive gap over the rows spanning the step (last row
+    // at-or-before t_prev up to the first row at-or-after t, capped at the
+    // last row), so a hole that starts before or ends after the step counts
+    // and off-grid rows still give their real 1 s gaps.
+    let start = before.saturating_sub(1);
+    let end = after.min(ref_rows.len() - 1);
+    if end > start {
+        for w in ref_rows[start..=end].windows(2) {
+            if w[1].ts - w[0].ts > tol_ms {
+                return true;
+            }
+        }
     }
-    ref_rows[after].ts - ref_rows[before - 1].ts > tol_ms
+    // Trailing edge: the ref ended before t: the uncovered tail must be <= tol.
+    if after == ref_rows.len() && t - ref_rows[end].ts > tol_ms {
+        return true;
+    }
+    false
 }
 
 fn jump_check(
@@ -951,6 +967,66 @@ mod tests {
             }
             std::fs::remove_dir_all(&root).ok();
         }
+    }
+
+    #[test]
+    fn off_grid_reference_still_covers_every_step() {
+        // Live refs carry arbitrary-ms stamps (1 s ref at a 500 ms offset),
+        // never aligned to the 60 s step grid. The gap measure must still see
+        // full coverage: the old span measure (last row <= t_prev to first row
+        // >= t) was always >= step and flagged EVERY step ref_missing.
+        let root = tmp("refoffgrid");
+        let (id, ref_id) = (91u64, 92u64);
+        let day = "2026-12-11";
+        let d0 = day_start_ms(day.parse().unwrap());
+        let mut rows = vec![]; let mut refs = vec![];
+        let mut t = d0;
+        while t < d0 + MS_PER_DAY {
+            rows.push(rec(id, t, 1.0 + (t / 60_000 % 89) as f64 * 1e-5, 0));
+            t += 60_000;
+        }
+        let mut rt = d0 + 500;
+        while rt < d0 + MS_PER_DAY {
+            refs.push(rec(ref_id, rt, 100.0 + (rt / 1000 % 89) as f64 * 1e-5, 0));
+            rt += 1_000;
+        }
+        write_day(&root, id, day, &rows);
+        write_day(&root, ref_id, day, &refs);
+        let d: NaiveDate = day.parse().unwrap();
+        let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000 }), 10, 100, &[]).unwrap();
+        assert_eq!(r["jump"]["ref_missing"].as_u64().unwrap(), 0, "off-grid ref covers every step: {r}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn reference_ending_inside_step_counts_tail() {
+        // Ref (1 s dense) ends 30 s into a 60 s step, tol 10 s: the uncovered
+        // tail t - last.ts = 30 s must count. The old code tested only
+        // t_prev - last.ts, negative here, and passed.
+        let root = tmp("reftailstep");
+        let (id, ref_id) = (93u64, 94u64);
+        let day = "2026-12-12";
+        let d0 = day_start_ms(day.parse().unwrap());
+        let ref_end = d0 + 10 * 3_600_000 + 30_000;
+        let mut rows = vec![]; let mut refs = vec![];
+        let mut t = d0;
+        while t < d0 + MS_PER_DAY {
+            rows.push(rec(id, t, 1.0 + (t / 60_000 % 89) as f64 * 1e-5, 0));
+            t += 60_000;
+        }
+        let mut rt = d0;
+        while rt <= ref_end {
+            refs.push(rec(ref_id, rt, 100.0 + (rt / 1000 % 89) as f64 * 1e-5, 0));
+            rt += 1_000;
+        }
+        write_day(&root, id, day, &rows);
+        write_day(&root, ref_id, day, &refs);
+        let d: NaiveDate = day.parse().unwrap();
+        let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 10_000 }), 10, 100, &[]).unwrap();
+        assert!(r["jump"]["ref_missing"].as_u64().unwrap() > 0, "ref ending inside the step must count its tail: {r}");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

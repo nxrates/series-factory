@@ -104,6 +104,29 @@ fn main() -> Result<()> {
     let _lock = if a.commit {
         Some(nxr_sdk::shard::acquire_idx_writer_lock(&pdir).context("prod writer lock held")?)
     } else { None };
+    // Manifest guard BEFORE any prod write: a non-idx (combined) manifest
+    // would refuse at the end, after the day loop had already rewritten prod
+    // shards, leaving prod changed and the manifest stale. Read it up front so
+    // a refusal leaves prod bytes untouched.
+    let mp = manifest_path(&pdir);
+    let mut manifest = if a.commit {
+        // manifest_path(pdir) is indexes/<id>/manifest.json in the current
+        // layout (s10/renko have their own bars/<id>/manifest.json), but a
+        // legacy/combined manifest may list every kind in one file. Never
+        // replace it wholesale (old code wiped s10/renko entries). ShardEntry
+        // has no kind field, so a same-date s10/renko entry and an idx entry
+        // are indistinguishable: refreshing idx would silently drop the other
+        // kind for that date. Refuse instead of guessing; the separate-bars
+        // layout (the norm) is unaffected because its manifest kind is "idx".
+        let mut m = read_manifest(&mp)?.unwrap_or_else(|| Manifest::new(a.ticker_id.to_string(), a.ticker_id, "idx"));
+        m.ticker_id = a.ticker_id;
+        if m.kind.split(',').any(|k| k != "idx") {
+            bail!("{}: manifest kind {:?} lists a non-idx kind; refusing to refresh idx over it (move s10/renko to their own manifest first)", mp.display(), m.kind);
+        }
+        Some(m)
+    } else {
+        None
+    };
     let mut report = vec![];
     let mut d = a.from;
     while d <= a.to {
@@ -132,21 +155,7 @@ fn main() -> Result<()> {
         }
         d = d.succ_opt().ok_or_else(|| anyhow::anyhow!("date overflow"))?;
     }
-    if a.commit {
-        // manifest_path(pdir) is indexes/<id>/manifest.json in the current
-        // layout (s10/renko have their own bars/<id>/manifest.json), but a
-        // legacy/combined manifest may list every kind in one file. Never
-        // replace it wholesale (old code wiped s10/renko entries). ShardEntry
-        // has no kind field, so a same-date s10/renko entry and an idx entry
-        // are indistinguishable: refreshing idx would silently drop the other
-        // kind for that date. Refuse instead of guessing; the separate-bars
-        // layout (the norm) is unaffected because its manifest kind is "idx".
-        let mp = manifest_path(&pdir);
-        let mut m = read_manifest(&mp)?.unwrap_or_else(|| Manifest::new(a.ticker_id.to_string(), a.ticker_id, "idx"));
-        m.ticker_id = a.ticker_id;
-        if m.kind.split(',').any(|k| k != "idx") {
-            bail!("{}: manifest kind {:?} lists a non-idx kind; refusing to refresh idx over it (move s10/renko to their own manifest first)", mp.display(), m.kind);
-        }
+    if let Some(mut m) = manifest {
         let before = m.shards.len();
         m.refresh_kind::<IndexRecord>(&pdir, "idx")?;
         eprintln!("merge_idx_gapfill: manifest entries before={before} after={}", m.shards.len());

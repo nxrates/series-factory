@@ -120,10 +120,25 @@ PY
     cat "$TMPD/continuity-${A}-staging.json" >&2; exit 1
   fi
   echo "   snapshot prod shards $A ($ID)"
-  # merge rewrites the prod shard in place (no backup): copy it first.
+  # merge rewrites the prod shard in place (no backup): copy it ONCE first.
+  # A failed copy is fatal (no silent backup-less merge), and a re-run keeps
+  # the pristine snapshot instead of overwriting it with already-merged shards.
+  SNAP="$OUT/.prod-snapshot/$ID"
   if [[ -d "$DATA/indexes/$ID" ]]; then
-    mkdir -p "$OUT/.prod-snapshot/$ID"
-    cp -p "$DATA"/indexes/"$ID"/*.idx "$OUT/.prod-snapshot/$ID"/ 2>/dev/null || true
+    if [[ -d "$SNAP" ]] && [[ -n "$(ls -A "$SNAP" 2>/dev/null)" ]]; then
+      echo "   snapshot $SNAP exists: keeping it (pristine)"
+    else
+      rm -rf "$SNAP"
+      mkdir -p "$SNAP"
+      shopt -s nullglob
+      for f in "$DATA"/indexes/"$ID"/*.idx; do
+        cp -p "$f" "$SNAP"/ || { echo "snapshot copy FAILED for $A: $f" >&2; exit 1; }
+      done
+      shopt -u nullglob
+      if [[ -z "$(ls -A "$SNAP" 2>/dev/null)" ]]; then
+        echo "snapshot EMPTY for $A ($ID): refusing to merge without a backup" >&2; exit 1
+      fi
+    fi
   fi
   echo "   merge $A ($ID)"
   merge-idx-gapfill --data-root "$DATA" --staging-root "$OUT" --ticker-id "$ID" --from "$FROM" --to "$TO" --max-gap-ms "${MAX_GAP_MS:-60000}" --commit
