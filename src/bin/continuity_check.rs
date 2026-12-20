@@ -213,25 +213,25 @@ fn sigma_from_reference(rows: &[Row], step_ms: u64, start: i64, end: i64, tol_ms
     (sum_t > 0.0 && sum_r2 > 0.0).then(|| (sum_r2 / sum_t).sqrt())
 }
 
-/// Count reference coverage failures: intervals of [range_start, range_end]
-/// where the reference has no row within max_gap (edge_tol_ms) — before the
-/// first row (> tol), after the last row (> tol), or an interior hole > tol.
-/// A truncated ref otherwise carries its last mid flat via mid_at and silently
-/// weakens the jump guard (MF-2). Returns count of uncovered steps evaluated
-/// against the checked rows (checked in jump_check caller loop instead).
+/// True when the reference does not cover the interval `[t_prev, t]` within
+/// `tol_ms`: the hole spanning the step (between the last row at-or-before
+/// `t_prev` and the first row at-or-after `t`) must be <= tol. A truncated ref
+/// otherwise carries its last mid flat via mid_at and silently weakens the
+/// jump guard (MF-2); a hole of 60-120 s with a 60 s step must not slip.
 fn ref_uncovered_steps(ref_rows: &[Row], t_prev: i64, t: i64, tol_ms: i64) -> bool {
-    // Uncovered if no ref row in [t_prev - tol? .. ] — precise rule:
-    // prev endpoint must have a ref row at-or-before it within tol of the
-    // NEXT ref row?? Simpler & strict: both endpoints need a ref row with
-    // ts <= t (mid_at Some) AND the last such row must be >= t - tol, except
-    // the leading edge which mid_at_tol allows first row within tol after t.
-    let covered = |tt: i64| -> bool {
-        if ref_rows.is_empty() { return false; }
-        if tt < ref_rows[0].ts { return ref_rows[0].ts - tt <= tol_ms; }
-        let last = ref_rows[ref_rows.partition_point(|r| r.ts <= tt) - 1];
-        tt - last.ts <= tol_ms
-    };
-    !(covered(t_prev) && covered(t))
+    let Some(first) = ref_rows.first() else { return true };
+    let Some(last) = ref_rows.last() else { return true };
+    let before = ref_rows.partition_point(|r| r.ts <= t_prev);
+    let after = ref_rows.partition_point(|r| r.ts < t);
+    // Leading edge: nothing at-or-before t_prev.
+    if before == 0 {
+        return first.ts - t <= tol_ms;
+    }
+    // Trailing edge: nothing at-or-after t.
+    if after == ref_rows.len() {
+        return last.ts < t_prev || t_prev - last.ts > tol_ms;
+    }
+    ref_rows[after].ts - ref_rows[before - 1].ts > tol_ms
 }
 
 fn jump_check(
@@ -363,7 +363,17 @@ fn check(
         let lo = day_start_ms(d);
         Some((lo, lo + MS_PER_DAY))
     }).collect();
-    let in_allowed = |from_ms: i64, to_ms: i64| allowed_ranges.iter().any(|&(lo, hi)| from_ms < hi && to_ms > lo);
+    // A gap is excused only for the part that lies inside allowed days: clip
+    // the gap to each allowed range; the uncovered remainder must be within
+    // max_gap. A gap straddling an allowed day and a live day still counts.
+    let in_allowed = |from_ms: i64, to_ms: i64| {
+        let mut uncovered = to_ms - from_ms;
+        for &(lo, hi) in &allowed_ranges {
+            let (a, b) = (from_ms.max(lo), to_ms.min(hi));
+            if b > a { uncovered -= b - a; }
+        }
+        uncovered <= max_gap
+    };
     let mut prev_ts: Option<i64> = range_start;
     let mut have_row = false;
     for r in &rows {
@@ -990,6 +1000,168 @@ mod tests {
         assert!(r["ref_missing"].as_u64().unwrap() > 0, "interior ref hole must fail: {r}");
         assert_eq!(r["ok"], false, "{r}");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn jump_step_zero_row_search_is_linear() {
+        // Step 0 walks every distinct ts with a monotone cursor; the old code
+        // re-scanned from t_prev each step (O(n^2)). 200k rows must finish
+        // quickly and check every step.
+        let root = tmp("step0");
+        let (id, ref_id) = (98u64, 99u64);
+        let day = "2026-12-15";
+        let d0 = day_start_ms(day.parse().unwrap());
+        let n = 200_000i64;
+        let rows: Vec<_> = (0..n).map(|k| rec(id, d0 + k * 400, 1.0 + (k % 89) as f64 * 1e-5, 0)).collect();
+        let refs: Vec<_> = (0..n).map(|k| rec(ref_id, d0 + k * 400, 100.0 + (k % 89) as f64 * 1e-5, 0)).collect();
+        write_day(&root, id, day, &rows);
+        write_day(&root, ref_id, day, &refs);
+        let d: NaiveDate = day.parse().unwrap();
+        let t0 = std::time::Instant::now();
+        let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: Some(0.01), edge_tol_ms: 60_000 }), 10, 100, &[]).unwrap();
+        let el = t0.elapsed();
+        assert!(r["jump"]["step_ms"] == 1000, "{r}");
+        assert!(el.as_secs() < 10, "step-0 over {n} rows took {el:?}: row search is not linear");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn ref_hole_at_max_gap_with_step_slips_nothing() {
+        // Ref rows every 60 s except a 90 s hole. Step 60 s, tol 60 s: the
+        // step crossing the hole (last ref <= t_prev, first ref >= t) spans
+        // 90 s > 60 s -> must fail. The old per-endpoint check passed both
+        // endpoints (each within 60 s of a ref row) and let the hole through.
+        let root = tmp("refhole90");
+        let (id, ref_id) = (95u64, 96u64);
+        let day = "2026-12-14";
+        let d0 = day_start_ms(day.parse().unwrap());
+        let hole = (d0 + 10 * 3_600_000, d0 + 10 * 3_600_000 + 90_000);
+        let mut rows = vec![]; let mut refs = vec![];
+        let mut t = d0;
+        while t < d0 + MS_PER_DAY {
+            rows.push(rec(id, t, 1.0 + (t / 60_000 % 89) as f64 * 1e-5, 0));
+            if !(t > hole.0 && t < hole.1) { refs.push(rec(ref_id, t, 100.0, 0)); }
+            t += 60_000;
+        }
+        write_day(&root, id, day, &rows);
+        write_day(&root, ref_id, day, &refs);
+        let d: NaiveDate = day.parse().unwrap();
+        let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000 }), 10, 100, &[]).unwrap();
+        assert!(r["ref_missing"].as_u64().unwrap() > 0, "90 s ref hole with 60 s step must fail: {r}");
+        assert_eq!(r["ok"], false, "{r}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn gap_straddling_allowed_day_still_counts() {
+        // Rows on 12-13 only; range from 12-12 (allowed, no shard) to 12-13.
+        // The leading gap 12-12T00:00..first row is 12 h, of which 24 h-... is
+        // on the allowed day but the remainder is inside the live day -> the
+        // uncovered part exceeds max_gap and must count.
+        let root = tmp("straddle");
+        let id = 97u64;
+        let d0 = day_start_ms("2026-12-13".parse().unwrap());
+        // rows start 6 h into the live day: 6 h of uncovered live time
+        let rows: Vec<_> = (360..(MS_PER_DAY / 60_000)).map(|k| rec(id, d0 + k * 60_000, 1.0 + k as f64 * 1e-5, 0)).collect();
+        write_day(&root, id, "2026-12-13", &rows);
+        let from: NaiveDate = "2026-12-12".parse().unwrap();
+        let to: NaiveDate = "2026-12-13".parse().unwrap();
+        let allow = vec!["2026-12-12".to_string()];
+        let r = check(&root, id, Some(from), Some(to), 60_000, 60_000, None, 5, 100, &allow).unwrap();
+        assert!(r["gaps_over_max"].as_u64().unwrap() >= 1, "straddling gap must count: {r}");
+        // Same range, rows from the live day's start: the whole gap lies in
+        // the allowed day -> exempt.
+        let root2 = tmp("inside");
+        let rows: Vec<_> = (0..(MS_PER_DAY / 60_000)).map(|k| rec(id, d0 + k * 60_000, 1.0 + k as f64 * 1e-5, 0)).collect();
+        write_day(&root2, id, "2026-12-13", &rows);
+        let allow = vec!["2026-12-12".to_string()];
+        let r2 = check(&root2, id, Some(from), Some(to), 60_000, 60_000, None, 5, 100, &allow).unwrap();
+        assert_eq!(r2["gaps_over_max"], 0, "gap wholly in allowed day must be exempt: {r2}");
+        assert_eq!(r2["ok"], true, "{r2}");
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&root2).ok();
+    }
+
+    #[test]
+    fn jump_step_zero_row_search_is_linear() {
+        // Step 0 walks every distinct ts with a monotone cursor; the old code
+        // re-scanned from t_prev each step (O(n^2)). 200k rows must finish
+        // quickly and check every step.
+        let root = tmp("step0");
+        let (id, ref_id) = (98u64, 99u64);
+        let day = "2026-12-15";
+        let d0 = day_start_ms(day.parse().unwrap());
+        let n = 200_000i64;
+        let rows: Vec<_> = (0..n).map(|k| rec(id, d0 + k * 400, 1.0 + (k % 89) as f64 * 1e-5, 0)).collect();
+        let refs: Vec<_> = (0..n).map(|k| rec(ref_id, d0 + k * 400, 100.0 + (k % 89) as f64 * 1e-5, 0)).collect();
+        write_day(&root, id, day, &rows);
+        write_day(&root, ref_id, day, &refs);
+        let d: NaiveDate = day.parse().unwrap();
+        let t0 = std::time::Instant::now();
+        let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: Some(0.01), edge_tol_ms: 60_000 }), 10, 100, &[]).unwrap();
+        let el = t0.elapsed();
+        assert!(r["jump"]["step_ms"] == 1000, "{r}");
+        assert!(el.as_secs() < 10, "step-0 over {n} rows took {el:?}: row search is not linear");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn ref_hole_at_max_gap_with_step_slips_nothing() {
+        // Ref rows every 60 s except a 90 s hole. Step 60 s, tol 60 s: the
+        // step crossing the hole (last ref <= t_prev, first ref >= t) spans
+        // 90 s > 60 s -> must fail. The old per-endpoint check passed both
+        // endpoints (each within 60 s of a ref row) and let the hole through.
+        let root = tmp("refhole90");
+        let (id, ref_id) = (95u64, 96u64);
+        let day = "2026-12-14";
+        let d0 = day_start_ms(day.parse().unwrap());
+        let hole = (d0 + 10 * 3_600_000, d0 + 10 * 3_600_000 + 90_000);
+        let mut rows = vec![]; let mut refs = vec![];
+        let mut t = d0;
+        while t < d0 + MS_PER_DAY {
+            rows.push(rec(id, t, 1.0 + (t / 60_000 % 89) as f64 * 1e-5, 0));
+            if !(t > hole.0 && t < hole.1) { refs.push(rec(ref_id, t, 100.0, 0)); }
+            t += 60_000;
+        }
+        write_day(&root, id, day, &rows);
+        write_day(&root, ref_id, day, &refs);
+        let d: NaiveDate = day.parse().unwrap();
+        let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000 }), 10, 100, &[]).unwrap();
+        assert!(r["ref_missing"].as_u64().unwrap() > 0, "90 s ref hole with 60 s step must fail: {r}");
+        assert_eq!(r["ok"], false, "{r}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn gap_straddling_allowed_day_still_counts() {
+        // Rows on an allowed day 12-12 (allowed, no shard) and 12-13 (live).
+        // The single trailing gap 12-12T00:00 -> 12-13T00:00 overlaps the
+        // allowed day but is not wholly inside it: must still count.
+        let root = tmp("straddle");
+        let id = 97u64;
+        let d0 = day_start_ms("2026-12-13".parse().unwrap());
+        let rows: Vec<_> = (0..(MS_PER_DAY / 60_000)).map(|k| rec(id, d0 + k * 60_000, 1.0 + k as f64 * 1e-5, 0)).collect();
+        write_day(&root, id, "2026-12-13", &rows);
+        let from: NaiveDate = "2026-12-12".parse().unwrap();
+        let to: NaiveDate = "2026-12-13".parse().unwrap();
+        let allow = vec!["2026-12-12".to_string()];
+        let r = check(&root, id, Some(from), Some(to), 60_000, 60_000, None, 5, 100, &allow).unwrap();
+        assert!(r["gaps_over_max"].as_u64().unwrap() >= 1, "straddling gap must count: {r}");
+        // Wholly-inside case: rows on 12-12 only, 12-13 allowed and missing.
+        let root2 = tmp("inside");
+        let d1 = day_start_ms("2026-12-12".parse().unwrap());
+        let rows: Vec<_> = (0..(MS_PER_DAY / 60_000)).map(|k| rec(id, d1 + k * 60_000, 1.0 + k as f64 * 1e-5, 0)).collect();
+        write_day(&root2, id, "2026-12-12", &rows);
+        let allow = vec!["2026-12-13".to_string()];
+        let r2 = check(&root2, id, Some(from), Some(to), 60_000, 60_000, None, 5, 100, &allow).unwrap();
+        assert_eq!(r2["gaps_over_max"], 0, "gap wholly in allowed day must be exempt: {r2}");
+        assert_eq!(r2["ok"], true, "{r2}");
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&root2).ok();
     }
 
     #[test]
