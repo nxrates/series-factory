@@ -20,7 +20,7 @@ use chrono::NaiveDate;
 use clap::Parser;
 use nxr_sdk::ipc::record::IndexRecord;
 use nxr_sdk::shard::{
-    day_start_ms, idx_dir, list_shards, manifest_path, read_manifest, read_shard_aligned, shard_path,
+    day_start_ms, idx_dir, manifest_path, read_manifest, read_shard_aligned, shard_path,
     write_manifest, write_shard_atomic, Manifest, ShardRecord, MS_PER_DAY,
 };
 use std::collections::BTreeMap;
