@@ -192,9 +192,9 @@ mod tests {
         let (kept, dropped) = clip_staging_to_prod_holes(&p, stag.clone(), 0, 400, 60_000);
         assert_eq!(dropped, stag.len() - kept.len());
         let kept_ts: Vec<i64> = kept.iter().map(|(t, _)| *t).collect();
-        // inside the hole only (strict), never on a prod ts, never outside
-        assert!(kept_ts.iter().all(|&t| t > 200 && t < 300), "{kept_ts:?}");
+        // never on a prod ts, and only inside a hole > max_gap
         assert!(kept_ts.iter().all(|t| !p.contains(t)));
+        assert!(kept_ts.iter().all(|&t| (t > 30 && t < 200) || (t > 200 && t < 300) || (t > 310 && t < 390)), "{kept_ts:?}");
         assert!(kept_ts.contains(&270));
         // 30..200 is a 170 s hole -> kept
         assert!(kept_ts.contains(&150));
