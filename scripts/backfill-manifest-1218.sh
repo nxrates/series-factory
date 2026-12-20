@@ -28,7 +28,13 @@
 #     families.pool_legs.assets curve_only flags. Only USDAT shows 60-300s gaps
 #     in the audit, but all three get the 300s allowance when listed.)
 # Commit flow per asset: onchain-backfill -> continuity-check (staging) ->
-# merge-idx-gapfill --commit -> continuity-check (prod). Any check failure aborts (set -e).
+# snapshot prod shards -> merge-idx-gapfill --commit (fills ONLY prod holes >
+# --max-gap-ms, never interleaving with live rows) -> continuity-check (prod).
+# Any check failure aborts with the failing asset named.
+# WBTC: BLOCKED here. The WBTC/USD leg is not a stored pool_legs composite, so
+# there is no WBTC asset to stage; its basis CSV is regenerated from the
+# backfilled .idx afterwards (run-order step 7) and cannot be produced by this
+# script.
 set -euo pipefail
 CONFIG=""; OUT=""; DATA=""; FROM=""; TO=""; DRY=1; COMMIT=0; REF_ID=""; REF_MAP=""; CURVE_IDS=()
 ASSETS="GHO,AUSD,CBBTC,CRVUSD,USDTB,WEETH,FRXUSD,WSTETH,OUSD,SYRUPUSDC,MUSD,USDAT,DOLA"
@@ -106,10 +112,25 @@ d=json.load(open(sys.argv[1]))
 open(sys.argv[2],"w").write("\n".join(d.get("skipped_days",[])) + ("\n" if d.get("skipped_days") else ""))
 PY
   echo "   continuity-check staging $A ($ID)"
-  check_series "$OUT" "$ID" "$REF" "$ALLOW" > "$TMPD/continuity-${A}-staging.json"
-  assert_jump_ok "$TMPD/continuity-${A}-staging.json" "$A" staging || { echo "staging check FAILED for $A" >&2; cat "$TMPD/continuity-${A}-staging.json" >&2; exit 1; }
-  merge-idx-gapfill --data-root "$DATA" --staging-root "$OUT" --ticker-id "$ID" --from "$FROM" --to "$TO" --commit
+  # set -e would abort on a nonzero continuity-check before the message below;
+  # capture the status so a failing check always names itself.
+  rc=0; check_series "$OUT" "$ID" "$REF" "$ALLOW" > "$TMPD/continuity-${A}-staging.json" || rc=$?
+  if (( rc != 0 )) || ! assert_jump_ok "$TMPD/continuity-${A}-staging.json" "$A" staging; then
+    echo "staging check FAILED for $A (continuity-check rc=$rc)" >&2
+    cat "$TMPD/continuity-${A}-staging.json" >&2; exit 1
+  fi
+  echo "   snapshot prod shards $A ($ID)"
+  # merge rewrites the prod shard in place (no backup): copy it first.
+  if [[ -d "$DATA/indexes/$ID" ]]; then
+    mkdir -p "$OUT/.prod-snapshot/$ID"
+    cp -p "$DATA"/indexes/"$ID"/*.idx "$OUT/.prod-snapshot/$ID"/ 2>/dev/null || true
+  fi
+  echo "   merge $A ($ID)"
+  merge-idx-gapfill --data-root "$DATA" --staging-root "$OUT" --ticker-id "$ID" --from "$FROM" --to "$TO" --max-gap-ms "${MAX_GAP_MS:-60000}" --commit
   echo "   continuity-check prod $A ($ID)"
-  check_series "$DATA" "$ID" "$REF" "" > "$TMPD/continuity-${A}-prod.json"
-  assert_jump_ok "$TMPD/continuity-${A}-prod.json" "$A" prod || { echo "prod check FAILED for $A after merge" >&2; cat "$TMPD/continuity-${A}-prod.json" >&2; exit 1; }
+  rc=0; check_series "$DATA" "$ID" "$REF" "" > "$TMPD/continuity-${A}-prod.json" || rc=$?
+  if (( rc != 0 )) || ! assert_jump_ok "$TMPD/continuity-${A}-prod.json" "$A" prod; then
+    echo "prod check FAILED for $A after merge (continuity-check rc=$rc)" >&2
+    cat "$TMPD/continuity-${A}-prod.json" >&2; exit 1
+  fi
 done

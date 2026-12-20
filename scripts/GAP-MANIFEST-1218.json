@@ -20606,10 +20606,13 @@
   "r3 claim '389/389 gaps with blocks' corrected: 389 basis gaps = CBBTC 9 + SYRUPUSDC 99 (incl stop_window counted in gaps_over_65s=98+stop) + WBTC 281; blocks now present on all, WBTC blocks informational (see above)"
  ],
  "notes_r5": [
-  "r5: merge_idx_gapfill --commit no longer replaces shared manifest wholesale (read_manifest + refresh_kind idx only; bails if manifest kind mentions s10/renko).",
+  "r5: merge_idx_gapfill --commit never replaces a shared manifest wholesale (read_manifest + refresh_kind idx only) and BAILS when the manifest kind lists any non-idx kind (s10/renko): a same-date entry of the other kind would be silently dropped by an idx refresh (ShardEntry has no kind field).",
   "r5: continuity_check reference tail/interior-hole coverage fails ref_missing; --allow-days gaps exempt (ok=true when only allowed days missing).",
   "r5: RED ref-edge fixtures fixed (checked rows track ref walk; real 1s/30s late ref rows).",
   "r5: backfill script curve-only repeatable, unique mktemp workdir, --ref-map-asset doc removed.",
   "SYRUPUSDC stop_window re-derived 12-15T23:51Z..12-18T23:45Z (matches addendum; verified in basis family below)."
+ ],
+ "notes_r7": [
+  "r7: merge fills staging ONLY inside prod holes > --max-gap-ms (clipped; staging_outside_holes reported) so 5 s staged heartbeats never interleave with live rows; backfill script snapshots prod shards before merge and names a failing continuity-check under set -e; allow-days excuses only the covered part of a gap; ref coverage uses the hole span (a max_gap hole with a max_gap step no longer slips)."
  ]
 }

@@ -29,6 +29,12 @@ Proxy top-up (owner): webshare >=250 GB plan (entry 1 TB fine); decodo 500 GB. P
 2. Dry-run per asset (scripts/backfill-manifest-1218.sh --dry-run): record rows/day.
 3. Real run: scripts/backfill-manifest-1218.sh --commit (resolves real ticker IDs from dry-run JSON, never ID=0; stages -> continuity-check staging -> merge-idx-gapfill --commit prod-wins -> continuity-check prod; aborts on any check failure).
 4. Recompute derived: s10-from-idx + merge-idx (TDWAP) over filled ranges (backfill-all pipeline steps).
-5. 12-18 tail: handled by live collectors once restarted; do not backfill today.
+5. 12-18 tail and 12-19: the script default TO=12-17 leaves 12-18T00:00..~21:50Z unfilled; today is
+   12-20 so 12-18 and 12-19 are backfillable (`--to 2026-12-19`). Live collectors own only today;
+   merge fills ONLY prod holes > max_gap, so staged rows never interleave with the live tail.
+   Snapshots of prod shards are taken before each merge (no in-place backup otherwise).
+7. WBTC basis: BLOCKED. WBTC/USD is not a stored pool_legs composite, so no tool here stages it;
+   the basis CSV can only be regenerated after a WBTC/USD .idx backfill exists. Do not run step 7
+   expecting this script to produce it.
 6. ref_idx_200ms 6 stopped feeds: regenerate from repaired .idx via /v1/idx path (not HyperSync).
    ref_marks CMC/CG + PYUSD stop: NOT chain history — config/proxy fix, cannot backfill.
