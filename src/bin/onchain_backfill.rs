@@ -35,6 +35,12 @@
 //! * Quote -> USD: each leg's TWAP stays in its pool quote and converts at t by the NXR
 //!   `<Q>/USD` `.idx` mid at t (`--bridge-root`, read-only), as live core converts a ticker to
 //!   its storage quote: the jump check's reference is that same series at that same instant.
+//!   A USDT/USDS bridge is used only if it passes the strict jump check against USDC/USD
+//!   over the grid (`K * sigma * sqrt(60 s)`, K = 10, sigma of USDC/USD over the same steps,
+//!   as continuity-check): a failing bridge (12-21: USDT/USD -8.7 bp wick 12-17 19:13, USDS/USD
+//!   90 jumps 12-15..12-18) excludes its legs (`bridges_rejected`, `legs_excluded`).
+//! * `--allow-empty-legs`: a leg with no usable swap in lookback + range is excluded
+//!   (`legs_excluded`) instead of failing the asset (DOLA's dead ethereum uniswap-v4 pool).
 //! * Heartbeat: a record is emitted on a mid change and at most 5 s apart. Header provider 0
 //!   (composite), flags BACKFILL | NO_BOOK | CONF_ACTIVE.
 
@@ -82,6 +88,10 @@ const HS_JITTER_MS: u64 = 3_000;
 const HEARTBEAT_MS: u64 = 5_000;
 const MIN_CURVE_RAW: u128 = 1_000_000;
 const MAX_QUOTE_GAP_MS: u64 = 300_000;
+/// Bridge gate: continuity-check's default K and step (a USDT/USDS bridge must pass the
+/// same strict jump check against USDC/USD the asset itself faces).
+const BRIDGE_JUMP_K: f64 = 10.0;
+const BRIDGE_STEP_MS: u64 = 60_000;
 /// Static sanity band for rate-anchored assets without a peg (SYRUPUSDC, USDC per token).
 const RATE_SANITY: (f64, f64) = (1.0, 1.3);
 const ASSETS: [&str; 13] = [
@@ -131,6 +141,10 @@ struct Args {
     /// Accept a leg dropped by the hold cap for over 25% of the range.
     #[arg(long)]
     allow_sparse: bool,
+    /// Exclude a leg with no usable swap in lookback + range (listed in `legs_excluded`)
+    /// instead of failing: a dead pool. Default fails (it may be a wrong pool id or topic).
+    #[arg(long)]
+    allow_empty_legs: bool,
     /// Count rows to be written per day and write nothing (no shards, sidecar or manifest).
     #[arg(long)]
     dry_run: bool,
@@ -389,6 +403,37 @@ impl Quote {
         let i = self.0.partition_point(|b| b.0 <= t);
         self.0[i.saturating_sub(1)].1
     }
+}
+
+/// Strict jump check of a quote bridge against USDC/USD over `[start, end]` on the
+/// `BRIDGE_STEP_MS` grid: a step whose log return differs from USDC/USD's by more than
+/// `BRIDGE_JUMP_K * sigma * sqrt(step)` (sigma = USDC/USD realized daily vol over the same
+/// steps) fails. Returns None when it passes, else the report (count, max, first examples).
+fn bridge_gate(sym: &str, q: &Quote, usdc: &Quote, start: u64, end: u64) -> Option<Value> {
+    let step = BRIDGE_STEP_MS as i64;
+    let at = |b: &Quote, t: i64| Some(b.at(t as u64)).filter(|v| *v > 0.0);
+    let sigma = series_factory::jump::sigma_daily(|t| at(usdc, t), step, start as i64, end as i64).unwrap_or(0.0);
+    let thr = BRIDGE_JUMP_K * sigma * (step as f64 / MS_PER_DAY as f64).sqrt();
+    let (mut jumps, mut max_bps, mut ex) = (0usize, 0.0f64, vec![]);
+    let mut t = start as i64;
+    while t + step <= end as i64 {
+        let (a, b) = (t, t + step);
+        t = b;
+        let (Some(qa), Some(qb), Some(ua), Some(ub)) = (at(q, a), at(q, b), at(usdc, a), at(usdc, b)) else { continue };
+        let excess = ((qb / qa).ln() - (ub / ua).ln()).abs();
+        max_bps = max_bps.max(excess * 1e4);
+        if !(excess <= thr) {
+            jumps += 1;
+            if ex.len() < 10 {
+                ex.push(json!({"from_ms": a, "to_ms": b, "excess_bps": excess * 1e4}));
+            }
+        }
+    }
+    (jumps > 0 || !(thr > 0.0)).then(|| json!({
+        "bridge": format!("{sym}/USD"), "vs": "USDC/USD", "k": BRIDGE_JUMP_K, "step_ms": step,
+        "sigma_daily": sigma, "threshold_bps": thr * 1e4, "jumps_over_k": jumps,
+        "max_excess_bps": max_bps, "examples": ex,
+    }))
 }
 
 /// The live compose loop at a 1 s cadence over `[from_ms - warmup - twap, end_ms)`, emitting
@@ -1338,6 +1383,7 @@ fn main() -> Result<()> {
     let mut legs = vec![];
     let mut used = vec![];
     let mut all_counts = vec![];
+    let mut excluded: Vec<Value> = vec![];
     for d in &descs {
         let cid = chain_id(&d.chain)?;
         let (b0, b1) = match bounds.get(&cid) {
@@ -1412,6 +1458,11 @@ fn main() -> Result<()> {
             hs.logs(cid, b0, b1, Some(&addr), &[CURVE_XCH], None)?
         };
         let (ev, counts) = to_events(&cfg, &logs);
+        if counts.usable == 0 && a.allow_empty_legs {
+            eprintln!("warning: {}: no usable events in lookback + range ({counts:?}); leg excluded (--allow-empty-legs)", cfg.id);
+            excluded.push(json!({"leg": cfg.id, "reason": "no usable swap in lookback + range", "logs": counts.total}));
+            continue;
+        }
         check_counts(&cfg.id, &counts)?;
         eprintln!("{}: {counts:?}", cfg.id);
         all_counts.push(
@@ -1429,18 +1480,43 @@ fn main() -> Result<()> {
     }
     let grid_start = from_ms.saturating_sub(params.warmup_ms + params.twap_ms) / 1000 * 1000;
     // Bridges: every leg quote -> USD from the NXR `<Q>/USD` .idx (the jump reference's own
-    // series). USDC/ETH must load; a USDT/USDS series that fails its checks drops its legs.
+    // series). USDC/ETH must load; a USDT/USDS series that fails its load checks or the
+    // strict jump gate against USDC/USD (`bridge_gate`) drops its legs.
     let mut bridges: std::collections::BTreeMap<String, Quote> = std::collections::BTreeMap::new();
+    let mut bridges_rejected: Vec<Value> = vec![];
     let (b0, b1) = (grid_start.saturating_sub(120_000), end_ms);
+    let gated = legs.iter().any(|l| l.quote_sym == "USDT" || l.quote_sym == "USDS");
+    let usdc_gate = if gated { Some(load_bridge(&a.bridge_root, "USDC", b0, b1, grid_start, 0.98, 1.02)?) } else { None };
     for (sym, lo, hi, required) in [("USDC", 0.98, 1.02, true), ("ETH", 100.0, 20_000.0, true), ("USDT", 0.9, 1.1, false), ("USDS", 0.9, 1.1, false)] {
         if !legs.iter().any(|l| l.quote_sym == sym) {
             continue;
         }
         match load_bridge(&a.bridge_root, sym, b0, b1, grid_start, lo, hi) {
-            Ok(q) => { bridges.insert(sym.into(), q); }
-            Err(e) if !required => eprintln!("warning: {sym}/USD bridge unavailable ({e:#}); {sym}-quoted legs excluded"),
+            Ok(q) => match usdc_gate.as_ref().filter(|_| !required).and_then(|u| bridge_gate(sym, &q, u, grid_start, end_ms)) {
+                Some(rep) => {
+                    eprintln!("warning: {sym}/USD bridge fails the strict jump check vs USDC/USD ({} steps, max {:.2} bp > {:.2} bp); {sym}-quoted legs excluded",
+                        rep["jumps_over_k"], rep["max_excess_bps"].as_f64().unwrap_or(0.0), rep["threshold_bps"].as_f64().unwrap_or(0.0));
+                    bridges_rejected.push(rep);
+                }
+                None => { bridges.insert(sym.into(), q); }
+            },
+            Err(e) if !required => {
+                eprintln!("warning: {sym}/USD bridge unavailable ({e:#}); {sym}-quoted legs excluded");
+                bridges_rejected.push(json!({"bridge": format!("{sym}/USD"), "unavailable": format!("{e:#}")}));
+            }
             Err(e) => return Err(e),
         }
+    }
+    // Legs without a bridge leave the composite here, so legs_used / sparse checks see the real set.
+    let keep: Vec<bool> = legs.iter().map(|l| bridges.contains_key(&l.quote_sym)).collect();
+    for (l, _) in legs.iter().zip(&keep).filter(|(_, k)| !**k) {
+        excluded.push(json!({"leg": l.id, "reason": format!("{}/USD bridge rejected", l.quote_sym)}));
+    }
+    let mut it = keep.iter();
+    legs.retain(|_| *it.next().unwrap());
+    used.retain(|u| legs.iter().any(|l| l.id == *u));
+    if legs.is_empty() {
+        bail!("{asset}: no leg left after exclusions: {}", serde_json::to_string(&excluded)?);
     }
     let bridge_src: Vec<String> = bridges.keys().map(|q| format!("{q}/USD idx {} under {}", nxr_sdk::try_resolve_ticker_id(&format!("{q}/USD")).unwrap_or(0), a.bridge_root.display())).collect();
     params.bridges = bridges;
@@ -1466,6 +1542,7 @@ fn main() -> Result<()> {
             "rows_per_day": per_day, "legs_skipped": skipped_legs,
             "total_rows": recs.len(), "rows_per_day": per_day,
             "leg_events": all_counts, "bridges": bridge_src,
+            "bridges_rejected": bridges_rejected, "legs_excluded": excluded,
         }))?);
         return Ok(());
     }
@@ -1488,7 +1565,8 @@ fn main() -> Result<()> {
             "legs_skipped_no_hypersync_math": skipped_legs,
             "rows_per_day": per_day,
             "leg_events": all_counts,
-            "legs_excluded": if rate_excluded { vec!["vault rate convertToAssets (no free archive RPC)"] } else { vec![] },
+            "legs_excluded": excluded.iter().cloned().chain(rate_excluded.then(|| json!("vault rate convertToAssets (no free archive RPC)"))).collect::<Vec<_>>(),
+            "bridges_rejected": bridges_rejected,
             "peg_band_gate": params.peg.is_some(),
             "static_sanity_band": params.sanity,
             "static_sanity_bridge": params.sanity_bridge,
@@ -1525,6 +1603,31 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use series_factory::sharding::read_manifest;
+
+    /// USDC/USD alternating +-1e-5 each minute over 4 h (60 s threshold ~2 bp).
+    fn usdc_and(f: impl Fn(u64, f64) -> f64) -> (Quote, Quote, u64, u64) {
+        let t0 = day_start_ms("2026-12-17".parse().unwrap()) as u64;
+        let n = 4 * 3600;
+        let u: Vec<(u64, f64)> = (0..n).map(|s| (t0 + s * 1000, if s % 120 < 60 { 1.000_01 } else { 0.999_99 })).collect();
+        let q: Vec<(u64, f64)> = u.iter().map(|&(t, v)| (t, f(t - t0, v))).collect();
+        (Quote(u), Quote(q), t0, t0 + n * 1000 - 1000)
+    }
+
+    #[test]
+    fn bridge_gate_passes_a_tracking_bridge_and_rejects_a_wick() {
+        // A USDT/USD that tracks USDC/USD (constant 3 bp basis) passes.
+        let (u, q, a, b) = usdc_and(|_, v| v * 1.0003);
+        assert!(bridge_gate("USDT", &q, &u, a, b).is_none());
+        // 12-17 19:13: a one-minute -8.7 bp USDT/USD wick (USDC flat) fails on both edges.
+        let (u, q, a, b) = usdc_and(|dt, v| if (7_200_000..7_260_000).contains(&dt) { v * (-8.7e-4f64).exp() } else { v });
+        let r = bridge_gate("USDT", &q, &u, a, b).expect("wick must reject the bridge");
+        assert_eq!(r["jumps_over_k"], 2, "{r}");
+        assert!((r["max_excess_bps"].as_f64().unwrap() - 8.7).abs() < 0.01, "{r}");
+        assert!(r["threshold_bps"].as_f64().unwrap() < 8.7, "{r}");
+        // A flat USDC/USD gives sigma 0: unverifiable, so rejected (fail closed).
+        let flat = Quote(u.0.iter().map(|&(t, _)| (t, 1.0)).collect());
+        assert!(bridge_gate("USDS", &q, &flat, a, b).is_some());
+    }
 
     fn pcfg(base_is_t0: bool) -> PoolCfg {
         PoolCfg {
