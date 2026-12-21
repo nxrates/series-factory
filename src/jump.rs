@@ -28,6 +28,31 @@ pub fn sigma_daily(mid_at: impl Fn(i64) -> Option<f64>, step_ms: i64, start: i64
     (sum_t > 0.0 && sum_r2 > 0.0).then(|| (sum_r2 / sum_t).sqrt())
 }
 
+/// [`sigma_daily`] over a gappy series (a live root with holes): a step with a missing
+/// endpoint is skipped, not a stop. Returns `(sigma, steps used)`; `None` when under
+/// `min_cover` of the steps in `[start, end]` have both endpoints, or every return is zero.
+pub fn sigma_daily_sparse(mid_at: impl Fn(i64) -> Option<f64>, step_ms: i64, start: i64, end: i64, min_cover: f64) -> Option<(f64, usize)> {
+    if step_ms <= 0 || end <= start {
+        return None;
+    }
+    let (mut sum_r2, mut used, mut steps) = (0.0f64, 0usize, 0usize);
+    let mut t = start;
+    let mut prev = mid_at(t).filter(|v| *v > 0.0);
+    while t + step_ms <= end {
+        t += step_ms;
+        steps += 1;
+        let cur = mid_at(t).filter(|v| *v > 0.0);
+        if let (Some(a), Some(b)) = (prev, cur) {
+            let r = (b / a).ln();
+            sum_r2 += r * r;
+            used += 1;
+        }
+        prev = cur;
+    }
+    let dt = used as f64 * step_ms as f64 / MS_PER_DAY as f64;
+    (used as f64 >= min_cover * steps as f64 && used > 0 && sum_r2 > 0.0).then(|| ((sum_r2 / dt).sqrt(), used))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41,5 +66,21 @@ mod tests {
         assert!(sigma_daily(|_| Some(1.0), 60_000, 0, MS_PER_DAY).is_none(), "flat");
         assert!(sigma_daily(|_| None, 60_000, 0, MS_PER_DAY).is_none(), "no start sample");
         assert!(sigma_daily(px, 0, 0, MS_PER_DAY).is_none(), "step 0");
+    }
+
+    #[test]
+    fn sparse_sigma_skips_holes_and_needs_cover() {
+        let px = |t: i64| Some(if (t / 60_000) % 2 == 0 { 1.0 } else { 2e-5f64.exp() });
+        let want = (4e-10f64 * 1440.0).sqrt();
+        let (s, n) = sigma_daily_sparse(px, 60_000, 0, MS_PER_DAY, 0.5).unwrap();
+        assert!((s - want).abs() < 1e-12 && n == 1440, "{s} {n}");
+        // a 6 h hole in the middle: same sigma from the rest, fewer steps
+        let holed = |t: i64| (!(6 * 3_600_000..12 * 3_600_000).contains(&t)).then(|| px(t)).flatten();
+        let (s, n) = sigma_daily_sparse(holed, 60_000, 0, MS_PER_DAY, 0.5).unwrap();
+        assert!((s - want).abs() < 1e-12 && n < 1440 && n > 1000, "{s} {n}");
+        assert!(sigma_daily(holed, 60_000, 0, MS_PER_DAY).map_or(true, |d| (d - want).abs() < 1e-12));
+        // under the cover floor -> None
+        assert!(sigma_daily_sparse(holed, 60_000, 0, MS_PER_DAY, 0.9).is_none());
+        assert!(sigma_daily_sparse(|_| Some(1.0), 60_000, 0, MS_PER_DAY, 0.5).is_none(), "flat");
     }
 }

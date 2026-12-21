@@ -46,6 +46,22 @@
 //!     Without it the outer stitch (a whole edge day at a wrong level) is never
 //!     compared with its neighbour.
 //!
+//!   * `--level-root L --level-bridge-id B` (r6): the LEVEL of the checked series against
+//!     live data, which step and seam checks cannot see (a constant offset cancels in
+//!     returns; the live|backfill stitches inside a partly live day are not range edges).
+//!     On every `--jump-step-ms` grid point of the range where both sides are fresh
+//!     (row within max_gap), `d = ln(checked / B) - ln(reference)`, the reference being
+//!     the live series in L (`--level-ticker-id`, default the checked id) over B, or a
+//!     `ts_ms,ratio` CSV (`--level-ref-csv`, an independent chain pool; held price, v3
+//!     state only moves on a swap). BACKFILL-flagged rows in L are never a reference.
+//!     Threshold `K * sigma * sqrt(step)`, sigma = realized vol of the LIVE ratio
+//!     (series / B in L, i.e. the ratio to the bridge, not the bridge's own vol) over
+//!     the `--level-sigma-days` (7) before `--from`, holes skipped (>= 50% cover). Fails
+//!     (level.ok = false) on any |d| over it, no sigma, or no overlapping point. Reports
+//!     mean / mean |d| / max |d| overall and per day, and every reference stitch (a
+//!     point where the reference starts or stops being fresh: where a merge switches
+//!     between live and backfill rows).
+//!
 //! Exit 0 clean, 1 violations. Read-only; safe on a live root copy.
 //!
 //! ```text
@@ -59,7 +75,7 @@ use clap::Parser;
 use nxr_sdk::ipc::record::IndexRecord;
 use nxr_sdk::shard::{
     day_start_ms, idx_dir, list_shards, read_shard_aligned, ShardRecord, FLAG_HEARTBEAT_SENTINEL,
-    MS_PER_DAY,
+    FLAG_HISTORICAL_BACKFILL, MS_PER_DAY,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -121,6 +137,21 @@ struct Args {
     /// seam steps (see module doc); needs a reference. Default: no seam check.
     #[arg(long)]
     seam_root: Option<PathBuf>,
+    /// Live root for the level check (module doc); needs --level-bridge-id.
+    #[arg(long)]
+    level_root: Option<PathBuf>,
+    /// Bridge ticker id in --level-root (ETH/USD, USDC/USD, ...): level and sigma are on the ratio to it.
+    #[arg(long)]
+    level_bridge_id: Option<u64>,
+    /// Live ticker id compared against (default: the checked id; one --ticker-id only).
+    #[arg(long)]
+    level_ticker_id: Option<u64>,
+    /// `ts_ms,ratio` CSV (onchain-backfill --pool-csv) as the level reference instead of live / bridge.
+    #[arg(long)]
+    level_ref_csv: Option<PathBuf>,
+    /// Trailing days before --from for the live-ratio sigma.
+    #[arg(long, default_value_t = 7)]
+    level_sigma_days: u64,
     /// File of YYYY-MM-DD lines: days tolerated missing in the checked root
     /// (staging partial root). Reported as allowed_missing_shards; any other
     /// missing day still fails. Reference shards are never tolerated.
@@ -699,6 +730,141 @@ fn check(
     }))
 }
 
+/// `--level-root` (module doc).
+struct LevelCfg {
+    root: PathBuf,
+    ref_id: Option<u64>,
+    bridge_id: u64,
+    ref_csv: Option<PathBuf>,
+    k: f64,
+    step_ms: i64,
+    tol_ms: i64,
+    sigma_days: u64,
+}
+
+/// Rows of `id` under `root` without BACKFILL-flagged rows, and how many were dropped.
+fn load_live(root: &Path, id: u64, from: NaiveDate, to: NaiveDate) -> Result<(Vec<Row>, usize)> {
+    let (rows, _) = load_rows(root, id, Some(from), Some(to))?;
+    let n = rows.len();
+    let live: Vec<Row> = rows.into_iter().filter(|r| r.flags & FLAG_HISTORICAL_BACKFILL == 0).collect();
+    let dropped = n - live.len();
+    Ok((live, dropped))
+}
+
+/// `ts_ms,price` CSV (header optional), sorted by ts; a non-positive or bad row is an error.
+fn load_csv(path: &Path) -> Result<Vec<Row>> {
+    let raw = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let mut out = vec![];
+    for (n, line) in raw.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || (n == 0 && line.starts_with("ts")) {
+            continue;
+        }
+        let (a, b) = line.split_once(',').with_context(|| format!("{}:{}: want ts_ms,price", path.display(), n + 1))?;
+        let (ts, px): (i64, f64) = (a.trim().parse()?, b.trim().parse()?);
+        if !(px > 0.0 && px.is_finite()) {
+            bail!("{}:{}: price {px} not positive", path.display(), n + 1);
+        }
+        out.push(Row { ts, mid: px, bid: px, ask: px, flags: 0 });
+    }
+    out.sort_by_key(|r| r.ts);
+    Ok(out)
+}
+
+#[derive(Default)]
+struct LevelAcc {
+    n: usize,
+    sum: f64,
+    sum_abs: f64,
+    max_abs: f64,
+    max_at: i64,
+}
+
+impl LevelAcc {
+    fn add(&mut self, t: i64, d: f64) {
+        self.n += 1;
+        self.sum += d;
+        self.sum_abs += d.abs();
+        if d.abs() > self.max_abs || self.n == 1 {
+            (self.max_abs, self.max_at) = (d.abs(), t);
+        }
+    }
+    fn json(&self) -> serde_json::Value {
+        let m = |x: f64| if self.n > 0 { x / self.n as f64 * 1e4 } else { 0.0 };
+        serde_json::json!({"points": self.n, "mean_bps": m(self.sum), "mean_abs_bps": m(self.sum_abs),
+            "max_abs_bps": self.max_abs * 1e4, "max_at_ms": (self.n > 0).then_some(self.max_at)})
+    }
+}
+
+fn level_check(data_root: &Path, id: u64, from: NaiveDate, to: NaiveDate, cfg: &LevelCfg, max_examples: usize) -> Result<serde_json::Value> {
+    let (rs, re) = (day_start_ms(from), day_start_ms(to) + MS_PER_DAY);
+    let sig_from = from.checked_sub_days(chrono::Days::new(cfg.sigma_days)).context("--level-sigma-days too large")?;
+    let ref_id = cfg.ref_id.unwrap_or(id);
+    let (checked, _) = load_rows(data_root, id, Some(from), Some(to))?;
+    let (live, live_bf) = load_live(&cfg.root, ref_id, sig_from, to)?;
+    let (bridge, bridge_bf) = load_live(&cfg.root, cfg.bridge_id, sig_from, to)?;
+    let (tol, step) = (cfg.tol_ms, cfg.step_ms);
+    let ratio = |rows: &[Row], t: i64| -> Option<f64> {
+        Some(fresh_mid(rows, t, tol)? / fresh_mid(&bridge, t, tol)?).filter(|v| *v > 0.0 && v.is_finite())
+    };
+    let sigma = series_factory::jump::sigma_daily_sparse(|t| ratio(&live, t), step, day_start_ms(sig_from), rs, 0.5);
+    let csv = cfg.ref_csv.as_deref().map(load_csv).transpose()?;
+    let reference = |t: i64| match &csv {
+        Some(c) => mid_at(c, t),
+        None => ratio(&live, t),
+    };
+    let thr = sigma.map_or(0.0, |(s, _)| cfg.k * s * (step as f64 / MS_PER_DAY as f64).sqrt());
+    let (mut all, mut days) = (LevelAcc::default(), BTreeMap::<String, LevelAcc>::new());
+    let (mut over, mut examples, mut stitches) = (0usize, vec![], vec![]);
+    let mut prev_ref: Option<(i64, bool, Option<f64>)> = None;
+    let mut t = rs;
+    while t < re {
+        let (c, r) = (ratio(&checked, t), reference(t));
+        let d = c.zip(r).map(|(c, r)| (c / r).ln());
+        if let Some(d) = d {
+            all.add(t, d);
+            days.entry(nxr_sdk::shard::ts_ms_to_utc_date(t).to_string()).or_default().add(t, d);
+            if !(d.abs() <= thr) {
+                over += 1;
+                if examples.len() < max_examples {
+                    examples.push(serde_json::json!({"ts_ms": t, "d_bps": d * 1e4}));
+                }
+            }
+        }
+        // A stitch: the reference turns fresh / stale between two grid points. Its level
+        // is d at the fresh side (the last live point before a hole, the first after).
+        if let Some((pt, pr, pd)) = prev_ref.filter(|p| p.1 != r.is_some()) {
+            let (at, dd, edge) = if pr { (pt, pd, "ref_end") } else { (t, d, "ref_start") };
+            if stitches.len() < 200 {
+                stitches.push(serde_json::json!({"edge": edge, "ts_ms": at, "d_bps": dd.map(|x| x * 1e4),
+                    "ok": dd.is_some_and(|x| x.abs() <= thr)}));
+            }
+        }
+        prev_ref = Some((t, r.is_some(), d));
+        t += step;
+    }
+    let missing = if sigma.is_none() { Some("no live-ratio sigma (under 50% cover in the trailing window)") }
+        else if all.n == 0 { Some("no grid point with both sides fresh") } else { None };
+    let mut v = all.json();
+    v["reference"] = match &cfg.ref_csv { Some(p) => format!("csv {}", p.display()), None => format!("live {ref_id} under {}", cfg.root.display()) }.into();
+    v["bridge_id"] = cfg.bridge_id.into();
+    v["k"] = cfg.k.into();
+    v["step_ms"] = step.into();
+    v["sigma_daily"] = sigma.map(|s| s.0).into();
+    v["sigma_steps"] = sigma.map(|s| s.1).into();
+    v["sigma_window"] = serde_json::json!([sig_from.to_string(), from.to_string()]);
+    v["threshold_bps"] = (thr * 1e4).into();
+    v["over_threshold"] = over.into();
+    v["examples"] = examples.into();
+    v["days"] = days.iter().map(|(d, a)| { let mut j = a.json(); j["date"] = d.clone().into(); j }).collect::<Vec<_>>().into();
+    v["stitches"] = stitches.into();
+    v["live_backfill_rows_dropped"] = live_bf.into();
+    v["bridge_backfill_rows_dropped"] = bridge_bf.into();
+    v["missing"] = missing.into();
+    v["ok"] = (missing.is_none() && over == 0).into();
+    Ok(v)
+}
+
 fn parse_ref_map(path: &Path) -> Result<BTreeMap<u64, Option<u64>>> {
     let raw = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let mut out = BTreeMap::new();
@@ -761,6 +927,15 @@ fn main() -> Result<()> {
         Some(p) => parse_ref_map(p)?,
         None => BTreeMap::new(),
     };
+    if a.level_root.is_some() != a.level_bridge_id.is_some() {
+        bail!("--level-root and --level-bridge-id go together");
+    }
+    if a.level_root.is_none() && (a.level_ticker_id.is_some() || a.level_ref_csv.is_some()) {
+        bail!("--level-ticker-id / --level-ref-csv need --level-root");
+    }
+    if a.level_ticker_id.is_some() && a.ticker_ids.len() > 1 {
+        bail!("--level-ticker-id needs exactly one --ticker-id");
+    }
     let ref_root = a.ref_root.clone().unwrap_or_else(|| a.data_root.clone());
     let mut all_ok = true;
     let mut out = vec![];
@@ -789,6 +964,22 @@ fn main() -> Result<()> {
             a.max_gaps,
             &allow_days,
         )?;
+        let mut r = r;
+        if let (Some(root), Some(bridge_id), Some(from), Some(to)) = (&a.level_root, a.level_bridge_id, a.from, a.to) {
+            let cfg = LevelCfg {
+                root: root.clone(),
+                ref_id: a.level_ticker_id,
+                bridge_id,
+                ref_csv: a.level_ref_csv.clone(),
+                k: a.jump_k,
+                step_ms: if a.jump_step_ms == 0 { 60_000 } else { a.jump_step_ms as i64 },
+                tol_ms: max_gap,
+                sigma_days: a.level_sigma_days,
+            };
+            let lv = level_check(&a.data_root, *id, from, to, &cfg, a.max_examples)?;
+            r["ok"] = (r["ok"].as_bool().unwrap_or(false) && lv["ok"].as_bool().unwrap_or(false)).into();
+            r["level"] = lv;
+        }
         all_ok &= r["ok"].as_bool().unwrap_or(false);
         out.push(r);
     }
@@ -1443,6 +1634,158 @@ mod tests {
         assert!(seams[1]["missing"].is_string(), "{r}");
         assert_eq!(r["seam_missing"], 1, "{r}");
         assert_eq!(r["ok"], false, "{r}");
+    }
+
+    // ---- --level-root (r6: a level offset passes every return check) ----
+
+    const LV_ID: u64 = 71;
+    const LV_BRIDGE: u64 = 72;
+
+    /// Ratio (asset / bridge) wiggles 1e-5 a minute; the bridge trends 2e-4 a minute, so
+    /// sigma of the RATIO (~1e-5 / sqrt(min)) is far under the bridge's own. Live root: the
+    /// bridge on 12-14..12-15 and the asset on 12-14 plus 12-15 outside `hole` (minutes);
+    /// staged root: the asset on 12-15 at `off(minute)` bp off the live level everywhere.
+    fn level_case(hole: std::ops::Range<i64>, off: impl Fn(i64) -> f64, live_tail_backfill_bp: Option<f64>, with_sigma_day: bool) -> (PathBuf, PathBuf) {
+        let (live, stg) = (tmp("lv-live"), tmp("lv-stg"));
+        for (k, day) in ["2026-12-14", "2026-12-15"].iter().enumerate() {
+            let d0 = day_start_ms(day.parse().unwrap());
+            let (mut a, mut b, mut st) = (vec![], vec![], vec![]);
+            for m in 0..1440i64 {
+                let t = d0 + m * 60_000;
+                let n = k as i64 * 1440 + m;
+                let ratio = 1.0 + if n % 2 == 0 { 1e-5 } else { -1e-5 };
+                let br = 2000.0 * (2e-4 * n as f64).exp();
+                b.push(rec(LV_BRIDGE, t, br, 0));
+                if k == 1 && hole.contains(&m) {
+                    if let Some(bp) = live_tail_backfill_bp {
+                        // a BACKFILL row in the live root (a past merge): never a reference
+                        a.push(rec(LV_ID, t, ratio * br * (bp * 1e-4f64).exp(), FLAG_HISTORICAL_BACKFILL));
+                    }
+                } else if k == 1 || with_sigma_day {
+                    a.push(rec(LV_ID, t, ratio * br, 0));
+                }
+                if k == 1 {
+                    st.push(rec(LV_ID, t, ratio * br * (off(m) * 1e-4f64).exp(), 0));
+                }
+            }
+            write_day(&live, LV_BRIDGE, day, &b);
+            if !a.is_empty() {
+                write_day(&live, LV_ID, day, &a);
+            }
+            if k == 1 {
+                write_day(&stg, LV_ID, day, &st);
+            }
+        }
+        (live, stg)
+    }
+
+    fn lv_cfg(live: &Path, csv: Option<PathBuf>) -> LevelCfg {
+        LevelCfg { root: live.to_path_buf(), ref_id: None, bridge_id: LV_BRIDGE, ref_csv: csv, k: 10.0, step_ms: 60_000, tol_ms: 60_000, sigma_days: 1 }
+    }
+
+    fn run_level(live: &Path, stg: &Path, csv: Option<PathBuf>) -> serde_json::Value {
+        let d: NaiveDate = "2026-12-15".parse().unwrap();
+        level_check(stg, LV_ID, d, d, &lv_cfg(live, csv), 10).unwrap()
+    }
+
+    #[test]
+    fn level_passes_the_live_level_and_lists_both_stitches() {
+        let (live, stg) = level_case(600..900, |_| 0.0, None, true);
+        let v = run_level(&live, &stg, None);
+        assert_eq!(v["ok"], true, "{v}");
+        // ratio sigma, not the bridge's: thr = 10 * 1e-5 * ~2 (alternating) ~ 2 bp
+        let thr = v["threshold_bps"].as_f64().unwrap();
+        assert!(thr > 1.0 && thr < 3.0, "{v}");
+        assert_eq!(v["points"], 1440 - 300, "{v}");
+        assert!(v["max_abs_bps"].as_f64().unwrap() < 1e-6, "{v}");
+        let st = v["stitches"].as_array().unwrap();
+        assert_eq!(st.len(), 2, "{v}");
+        assert_eq!(st[0]["edge"], "ref_end");
+        assert_eq!(st[1]["edge"], "ref_start");
+        assert!(st.iter().all(|s| s["ok"] == true), "{v}");
+        std::fs::remove_dir_all(&live).ok();
+        std::fs::remove_dir_all(&stg).ok();
+    }
+
+    #[test]
+    fn level_fails_a_constant_offset_that_every_step_check_passes() {
+        let (live, stg) = level_case(600..900, |_| 3.0, None, true);
+        let v = run_level(&live, &stg, None);
+        assert_eq!(v["ok"], false, "{v}");
+        assert!((v["mean_bps"].as_f64().unwrap() - 3.0).abs() < 0.01, "{v}");
+        assert_eq!(v["over_threshold"], 1440 - 300, "{v}");
+        // the same staged day passes the return check vs the live series (offset cancels)
+        let d: NaiveDate = "2026-12-15".parse().unwrap();
+        let cfg = JumpCfg { ref_root: live.clone(), ref_id: LV_BRIDGE, k: 10.0, step_ms: 60_000, sigma: None, edge_tol_ms: 60_000, lag_ms: 0, seam_root: None };
+        let j = check(&stg, LV_ID, Some(d), Some(d), 60_000, 60_000, Some(&cfg), 10, 100, &[]).unwrap();
+        assert_eq!(j["jumps_over_k"], 0, "{j}");
+        std::fs::remove_dir_all(&live).ok();
+        std::fs::remove_dir_all(&stg).ok();
+    }
+
+    #[test]
+    fn level_fails_an_inner_stitch_offset() {
+        // staged drifts 4 bp off only from 14:00 (inside the live hole 10:00-15:00): the
+        // merged day would step 4 bp at the 15:00 live|backfill stitch, inside the range.
+        let (live, stg) = level_case(600..900, |m| if m >= 840 { 4.0 } else { 0.0 }, None, true);
+        let v = run_level(&live, &stg, None);
+        assert_eq!(v["ok"], false, "{v}");
+        let st = v["stitches"].as_array().unwrap();
+        assert_eq!(st[0]["ok"], true, "{v}");
+        assert_eq!(st[1]["ok"], false, "{v}");
+        assert!((st[1]["d_bps"].as_f64().unwrap() - 4.0).abs() < 0.01, "{v}");
+        assert_eq!(st[1]["ts_ms"], day_start_ms("2026-12-15".parse().unwrap()) + 900 * 60_000, "{v}");
+        std::fs::remove_dir_all(&live).ok();
+        std::fs::remove_dir_all(&stg).ok();
+    }
+
+    #[test]
+    fn level_never_uses_live_backfill_rows_and_fails_without_sigma() {
+        // BACKFILL rows in the hole carry a 50 bp level: dropped, not compared.
+        let (live, stg) = level_case(600..900, |_| 0.0, Some(50.0), true);
+        let v = run_level(&live, &stg, None);
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["live_backfill_rows_dropped"], 300, "{v}");
+        assert_eq!(v["points"], 1440 - 300, "{v}");
+        std::fs::remove_dir_all(&live).ok();
+        std::fs::remove_dir_all(&stg).ok();
+        // no live asset in the trailing window -> no sigma -> fail, never a pass
+        let (live, stg) = level_case(600..900, |_| 0.0, None, false);
+        let v = run_level(&live, &stg, None);
+        assert_eq!(v["ok"], false, "{v}");
+        assert!(v["missing"].is_string(), "{v}");
+        std::fs::remove_dir_all(&live).ok();
+        std::fs::remove_dir_all(&stg).ok();
+    }
+
+    #[test]
+    fn level_against_an_independent_csv_ratio() {
+        let (live, stg) = level_case(0..0, |_| 0.0, None, true);
+        let d0 = day_start_ms("2026-12-15".parse().unwrap());
+        let csv = |bp: f64, tag: &str| {
+            let p = live.join(format!("pool-{tag}.csv"));
+            // one swap every 3 min (held between), starting the day before
+            let mut body = String::from("ts_ms,price\n");
+            for m in (-10..1440i64).step_by(3) {
+                let ratio = 1.0 + if (1440 + m) % 2 == 0 { 1e-5 } else { -1e-5 };
+                body.push_str(&format!("{},{}\n", d0 + m * 60_000, ratio * (bp * 1e-4f64).exp()));
+            }
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+        let ok = run_level_csv(&live, &stg, csv(0.0, "same"));
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(ok["points"], 1440, "{ok}");
+        let off = run_level_csv(&live, &stg, csv(5.0, "off"));
+        assert_eq!(off["ok"], false, "{off}");
+        assert!((off["mean_bps"].as_f64().unwrap() + 5.0).abs() < 0.05, "{off}");
+        std::fs::remove_dir_all(&live).ok();
+        std::fs::remove_dir_all(&stg).ok();
+    }
+
+    fn run_level_csv(live: &Path, stg: &Path, csv: PathBuf) -> serde_json::Value {
+        let d: NaiveDate = "2026-12-15".parse().unwrap();
+        level_check(stg, LV_ID, d, d, &lv_cfg(live, Some(csv)), 10).unwrap()
     }
 
     // ---- --jump-ref-lag-ms (12-21: on-chain cbBTC lags 1-min BTC/USD spikes) ----
