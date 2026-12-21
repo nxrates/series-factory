@@ -36,6 +36,15 @@
 //!     reusing one CEX move, or a pool that follows a CEX wick and never comes
 //!     back all still fail. Steps that fail the unlagged check but match the
 //!     lagged path are reported as `lag_excused` (+ `lag_examples`).
+//!   * `--seam-root R` (with a reference): the two steps straddling the range
+//!     edges, `[start - step, start + step]` and `[end - step, end + step]`, are
+//!     jump-checked too, the outside endpoint read from R's neighbour days
+//!     (`from - 1`, `to + 1`; prod for a staging root). Each endpoint must have a
+//!     row within max_gap before it, and the reference must cover the step: a
+//!     missing neighbour, a gap or an uncovered reference is `seam_missing`. A
+//!     failing seam step counts in `jumps_over_k` (`jump.seams` lists both).
+//!     Without it the outer stitch (a whole edge day at a wrong level) is never
+//!     compared with its neighbour.
 //!
 //! Exit 0 clean, 1 violations. Read-only; safe on a live root copy.
 //!
@@ -108,6 +117,10 @@ struct Args {
     /// wrapped/on-chain series vs a CEX reference (see module doc). Max 600000.
     #[arg(long, default_value_t = 0)]
     jump_ref_lag_ms: u64,
+    /// Root of the neighbour days (`from - 1`, `to + 1`) for the two range-edge
+    /// seam steps (see module doc); needs a reference. Default: no seam check.
+    #[arg(long)]
+    seam_root: Option<PathBuf>,
     /// File of YYYY-MM-DD lines: days tolerated missing in the checked root
     /// (staging partial root). Reported as allowed_missing_shards; any other
     /// missing day still fails. Reference shards are never tolerated.
@@ -147,6 +160,8 @@ struct JumpCfg {
     edge_tol_ms: i64,
     /// 0 = strict. See `--jump-ref-lag-ms`.
     lag_ms: i64,
+    /// Neighbour-day root for the range-edge seam steps (`--seam-root`).
+    seam_root: Option<PathBuf>,
 }
 
 /// Grid of the lagged-window search (ms).
@@ -244,24 +259,10 @@ fn mid_at_tol(rows: &[Row], t: i64, tol_ms: i64) -> Option<f64> {
 }
 
 fn sigma_from_reference(rows: &[Row], step_ms: u64, start: i64, end: i64, tol_ms: i64) -> Option<f64> {
-    if step_ms == 0 || rows.is_empty() || end <= start {
+    if rows.is_empty() {
         return None;
     }
-    let step = step_ms as i64;
-    let (mut sum_r2, mut sum_t) = (0.0f64, 0.0f64);
-    let mut t = start;
-    let mut prev = mid_at_tol(rows, t, tol_ms)?;
-    while t + step <= end {
-        t += step;
-        let Some(cur) = mid_at_tol(rows, t, tol_ms) else { break };
-        if prev > 0.0 && cur > 0.0 {
-            let r = (cur / prev).ln();
-            sum_r2 += r * r;
-            sum_t += step as f64 / (MS_PER_DAY as f64);
-        }
-        prev = cur;
-    }
-    (sum_t > 0.0 && sum_r2 > 0.0).then(|| (sum_r2 / sum_t).sqrt())
+    series_factory::jump::sigma_daily(|t| mid_at_tol(rows, t, tol_ms), step_ms as i64, start, end)
 }
 
 /// True when the reference does not cover the interval `[t_prev, t]` within
@@ -455,6 +456,57 @@ fn jump_check(
     })
 }
 
+/// Last mid at or before `t`, only if that row is at most `tol_ms` old.
+fn fresh_mid(rows: &[Row], t: i64, tol_ms: i64) -> Option<f64> {
+    let i = rows.partition_point(|r| r.ts <= t);
+    (i > 0 && t - rows[i - 1].ts <= tol_ms).then(|| rows[i - 1].mid)
+}
+
+/// The two range-edge seam steps (module doc, `--seam-root`): `before` / `after` are the
+/// neighbour-day rows, `rows` the in-range ones. Same threshold as the step check over the
+/// two-step span, same one-lag-path rule when `lag_ms > 0` (starting in step, d1 = 0).
+fn seam_check(rows: &[Row], before: &[Row], after: &[Row], ref_rows: &[Row], cfg: &JumpCfg, sigma: f64, range_start: i64, range_end: i64) -> Vec<serde_json::Value> {
+    let step = if cfg.step_ms == 0 { 60_000 } else { cfg.step_ms as i64 };
+    let tol = cfg.edge_tol_ms;
+    [("lead", range_start, before, rows), ("trail", range_end, rows, after)]
+        .into_iter()
+        .map(|(edge, at, a_rows, b_rows)| {
+            let (a, b) = (at - step, at + step);
+            let base = serde_json::json!({"edge": edge, "from_ms": a, "to_ms": b});
+            let missing = |why: &str| {
+                let mut v = base.clone();
+                v["ok"] = false.into();
+                v["missing"] = why.into();
+                v
+            };
+            let (Some(ca), Some(cb)) = (fresh_mid(a_rows, a, tol), fresh_mid(b_rows, b, tol)) else {
+                return missing("checked: no row within max_gap of a seam endpoint");
+            };
+            let (Some(ra), Some(rb)) = (mid_at_tol(ref_rows, a, tol), mid_at_tol(ref_rows, b, tol)) else {
+                return missing("reference: no row at a seam endpoint");
+            };
+            if ref_uncovered_steps(ref_rows, a, b, tol) || !(ca > 0.0 && cb > 0.0 && ra > 0.0 && rb > 0.0) {
+                return missing("reference does not cover the seam step");
+            }
+            let (checked, reference) = ((cb / ca).ln(), (rb / ra).ln());
+            let excess = (checked - reference).abs();
+            let thr = cfg.k * sigma * ((b - a) as f64 / MS_PER_DAY as f64).sqrt();
+            let lagged = (excess > thr && cfg.lag_ms > 0)
+                .then(|| lagged_excess(checked, ref_rows, a, b, 0, cfg.lag_ms, tol))
+                .flatten()
+                .filter(|(ex, _)| *ex <= thr);
+            let mut v = base.clone();
+            v["ok"] = (excess <= thr || lagged.is_some()).into();
+            v["checked_bps"] = (checked * 1e4).into();
+            v["ref_bps"] = (reference * 1e4).into();
+            v["excess_bps"] = (excess * 1e4).into();
+            v["threshold_bps"] = (thr * 1e4).into();
+            v["lag_excused"] = (excess > thr && lagged.is_some()).into();
+            v
+        })
+        .collect()
+}
+
 fn check(
     data_root: &Path,
     id: u64,
@@ -580,21 +632,38 @@ fn check(
     let mut ref_missing_shards: Vec<String> = vec![];
     let jump_val = match jump {
         Some(cfg) => {
+            // Seams read the reference one day past each edge (the neighbour days must exist).
+            let seam = cfg.seam_root.as_deref().zip(from.and_then(|f| f.pred_opt())).zip(to.and_then(|t| t.succ_opt()));
+            let (rf, rt) = seam.map_or((from, to), |((_, p), n)| (Some(p), Some(n)));
             let (ref_rows, ref_missing) = if cfg.ref_root.as_path() == data_root && cfg.ref_id == id {
                 (rows.clone(), vec![])
             } else {
-                load_rows(&cfg.ref_root, cfg.ref_id, from, to)?
+                load_rows(&cfg.ref_root, cfg.ref_id, rf, rt)?
             };
             ref_missing_shards = ref_missing;
             let rs = range_start.unwrap_or_else(|| rows.first().map(|r| r.ts).unwrap_or(0));
             let re = range_end.unwrap_or_else(|| rows.last().map(|r| r.ts + 1).unwrap_or(0));
             let mut v = jump_check(&rows, &ref_rows, cfg, rs, re, max_examples);
-            v["jumps_over_k"] = serde_json::json!(v["jumps_over_k"].as_u64().unwrap_or(0));
+            let mut jumps = v["jumps_over_k"].as_u64().unwrap_or(0);
+            let sigma = v["sigma_daily"].as_f64().unwrap_or(0.0);
+            if let Some(((sroot, prev), next)) = seam.filter(|_| sigma > 0.0 && sigma.is_finite()) {
+                let (before, _) = load_rows(sroot, id, Some(prev), Some(prev))?;
+                let (after, _) = load_rows(sroot, id, Some(next), Some(next))?;
+                let seams = seam_check(&rows, &before, &after, &ref_rows, cfg, sigma, rs, re);
+                let missing = seams.iter().filter(|s| s.get("missing").is_some()).count();
+                let failed = seams.iter().filter(|s| s["ok"] == false && s.get("missing").is_none()).count();
+                jumps += failed as u64;
+                v["seam_missing"] = missing.into();
+                v["seam_jumps"] = failed.into();
+                v["seams"] = seams.into();
+            }
+            v["jumps_over_k"] = serde_json::json!(jumps);
             v
         }
         None => serde_json::Value::Null,
     };
     let jumps = jump_val["jumps_over_k"].as_u64().unwrap_or(0);
+    let seam_missing = jump_val["seam_missing"].as_u64().unwrap_or(0);
     let ref_missing = jump_val["ref_missing"].as_u64().unwrap_or(0)
         + jump_val["ref_sigma_missing"].as_bool().unwrap_or(false) as u64
         + ref_missing_shards.len() as u64;
@@ -607,6 +676,7 @@ fn check(
         && flat_runs == 0
         && jumps == 0
         && ref_missing == 0
+        && seam_missing == 0
         && missing_shards.is_empty();
     Ok(serde_json::json!({
         "ticker_id": id,
@@ -624,7 +694,7 @@ fn check(
         "flat_fill_runs": flat_runs, "flat_fill_max_span_ms": flat_max_ms,
         "flat_min_ms": flat_min, "flat_fill_examples": flat_examples,
         "heartbeat_flat_runs": heartbeat_flat_runs,
-        "jump": jump_val, "jumps_over_k": jumps,
+        "jump": jump_val, "jumps_over_k": jumps, "seam_missing": seam_missing,
         "ok": ok,
     }))
 }
@@ -705,6 +775,7 @@ fn main() -> Result<()> {
             sigma: a.jump_sigma,
             edge_tol_ms: max_gap,
             lag_ms: a.jump_ref_lag_ms as i64,
+            seam_root: a.seam_root.clone(),
         });
         let r = check(
             &a.data_root,
@@ -806,7 +877,7 @@ mod tests {
         let d: NaiveDate = day.parse().unwrap();
         let r = check(
             &root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 8.0, step_ms: 60_000, sigma: None, edge_tol_ms: 60_000, lag_ms: 0 }),
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 8.0, step_ms: 60_000, sigma: None, edge_tol_ms: 60_000, lag_ms: 0, seam_root: None }),
             10, 100, &[],
         ).unwrap();
         assert_eq!(r["duplicate_ts"], 0);
@@ -863,7 +934,7 @@ mod tests {
         // as ref_sigma_missing, which would mask the jump assertion below).
         let r = check(
             &root, bad, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 8.0, step_ms: 10_000, sigma: Some(1e-4), edge_tol_ms: 60_000, lag_ms: 0 }),
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 8.0, step_ms: 10_000, sigma: Some(1e-4), edge_tol_ms: 60_000, lag_ms: 0, seam_root: None }),
             5, 100, &[],
         ).unwrap();
         assert!(r["duplicate_ts"].as_u64().unwrap() >= 1, "{r}");
@@ -946,7 +1017,7 @@ mod tests {
         write_day(&root, ref_id, day, &refs);
         let d: NaiveDate = day.parse().unwrap();
         let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0, seam_root: None }), 10, 100, &[]).unwrap();
         assert!(r["ref_missing"].as_u64().unwrap() > 0, "late ref must count ref_missing: {r}");
         assert_eq!(r["ok"], false, "{r}");
 
@@ -954,7 +1025,7 @@ mod tests {
         let root2 = tmp("emptyref");
         write_day(&root2, id, day, &rows);
         let r2 = check(&root2, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root2.clone(), ref_id: 4242, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root2.clone(), ref_id: 4242, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0, seam_root: None }), 10, 100, &[]).unwrap();
         assert!(r2["ref_missing"].as_u64().unwrap() > 0, "{r2}");
         assert_eq!(r2["ok"], false, "{r2}");
         std::fs::remove_dir_all(&root).ok(); std::fs::remove_dir_all(&root2).ok();
@@ -982,7 +1053,7 @@ mod tests {
         let from: NaiveDate = "2026-12-06".parse().unwrap();
         let to: NaiveDate = "2026-12-07".parse().unwrap();
         let r = check(&root, id, Some(from), Some(to), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0, seam_root: None }), 10, 100, &[]).unwrap();
         assert_eq!(r["ref_missing_shards"].as_array().unwrap().len(), 1, "{r}");
         assert_eq!(r["ok"], false, "{r}");
         std::fs::remove_dir_all(&root).ok();
@@ -1024,12 +1095,12 @@ mod tests {
         let d: NaiveDate = "2026-12-09".parse().unwrap();
         // sigma None + step 0: main() rejects; check() must fail (ref_sigma_missing), not flag every move / pass.
         let r = check(&root, id, Some(d), Some(d), 3_600_000, 3_600_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: None, edge_tol_ms: 60_000, lag_ms: 0 }), 5, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: None, edge_tol_ms: 60_000, lag_ms: 0, seam_root: None }), 5, 100, &[]).unwrap();
         assert_eq!(r["jump"]["ref_sigma_missing"], true, "{r}");
         assert_eq!(r["ok"], false, "{r}");
         // step 0 WITH sigma: consecutive-row cursor path runs (O(n log n)) and completes fast.
         let r = check(&root, id, Some(d), Some(d), 3_600_000, 3_600_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: Some(0.001), edge_tol_ms: 60_000, lag_ms: 0 }), 5, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: Some(0.001), edge_tol_ms: 60_000, lag_ms: 0, seam_root: None }), 5, 100, &[]).unwrap();
         assert!(r["jump"]["ref_missing"].as_u64().unwrap() == 0, "{r}");
         assert_eq!(r["jump"]["jumps_over_k"].as_u64().unwrap(), 9, "9 consecutive 100bp steps must all flag: {r}");
         std::fs::remove_dir_all(&root).ok();
@@ -1072,7 +1143,7 @@ mod tests {
             let d: NaiveDate = day.parse().unwrap();
             for sigma in [None, Some(0.01)] {
                 let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-                    Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma, edge_tol_ms: 60_000, lag_ms: 0 }), 5, 100, &[]).unwrap();
+                    Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma, edge_tol_ms: 60_000, lag_ms: 0, seam_root: None }), 5, 100, &[]).unwrap();
                 assert_eq!(r["ref_missing"].as_u64().unwrap(), 0, "late={late_ms} sigma={sigma:?}: {r}");
                 assert_eq!(r["ok"], true, "late={late_ms} sigma={sigma:?}: {r}");
             }
@@ -1105,7 +1176,7 @@ mod tests {
         write_day(&root, ref_id, day, &refs);
         let d: NaiveDate = day.parse().unwrap();
         let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0, seam_root: None }), 10, 100, &[]).unwrap();
         assert_eq!(r["jump"]["ref_missing"].as_u64().unwrap(), 0, "off-grid ref covers every step: {r}");
         std::fs::remove_dir_all(&root).ok();
     }
@@ -1135,7 +1206,7 @@ mod tests {
         write_day(&root, ref_id, day, &refs);
         let d: NaiveDate = day.parse().unwrap();
         let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 10_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 10_000, lag_ms: 0, seam_root: None }), 10, 100, &[]).unwrap();
         assert!(r["jump"]["ref_missing"].as_u64().unwrap() > 0, "ref ending inside the step must count its tail: {r}");
         std::fs::remove_dir_all(&root).ok();
     }
@@ -1159,7 +1230,7 @@ mod tests {
         write_day(&root, ref_id, day, &refs);
         let d: NaiveDate = day.parse().unwrap();
         let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0, seam_root: None }), 10, 100, &[]).unwrap();
         assert!(r["ref_missing"].as_u64().unwrap() > 0, "truncated ref tail must fail: {r}");
         assert_eq!(r["ok"], false, "{r}");
         std::fs::remove_dir_all(&root).ok();
@@ -1183,7 +1254,7 @@ mod tests {
         write_day(&root, ref_id, day, &refs);
         let d: NaiveDate = day.parse().unwrap();
         let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0, seam_root: None }), 10, 100, &[]).unwrap();
         assert!(r["ref_missing"].as_u64().unwrap() > 0, "interior ref hole must fail: {r}");
         assert_eq!(r["ok"], false, "{r}");
         std::fs::remove_dir_all(&root).ok();
@@ -1206,7 +1277,7 @@ mod tests {
         let d: NaiveDate = day.parse().unwrap();
         let t0 = std::time::Instant::now();
         let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0, seam_root: None }), 10, 100, &[]).unwrap();
         let el = t0.elapsed();
         assert!(r["jump"]["step_ms"] == 1000, "{r}");
         assert!(el.as_secs() < 10, "step-0 over {n} rows took {el:?}: row search is not linear");
@@ -1235,7 +1306,7 @@ mod tests {
         write_day(&root, ref_id, day, &refs);
         let d: NaiveDate = day.parse().unwrap();
         let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0, seam_root: None }), 10, 100, &[]).unwrap();
         assert!(r["ref_missing"].as_u64().unwrap() > 0, "90 s ref hole with 60 s step must fail: {r}");
         assert_eq!(r["ok"], false, "{r}");
         std::fs::remove_dir_all(&root).ok();
@@ -1293,6 +1364,87 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    // ---- --seam-root (r5: the range-edge stitch was never jump-checked) ----
+
+    /// Prod root: checked + reference on 12-14..12-16 (1-min rows, reference wiggles 1e-5);
+    /// staging root: the checked 12-15 only, at `lvl_bp` off the prod level. Returns the check.
+    fn seam_case(lvl_bp: f64, drop_next_day: bool) -> serde_json::Value {
+        let (prod, stg) = (tmp("seam-prod"), tmp("seam-stg"));
+        let (id, ref_id) = (61u64, 62u64);
+        for (k, day) in ["2026-12-14", "2026-12-15", "2026-12-16"].iter().enumerate() {
+            let d0 = day_start_ms(day.parse().unwrap());
+            let (mut c, mut r, mut st) = (vec![], vec![], vec![]);
+            for m in 0..(MS_PER_DAY / 60_000) {
+                let t = d0 + m * 60_000;
+                let w = if (k as i64 * 1440 + m) % 2 == 0 { 1.000_01 } else { 0.999_99 };
+                r.push(rec(ref_id, t, w, 0));
+                c.push(rec(id, t, w, 0));
+                st.push(rec(id, t, w * (lvl_bp * 1e-4f64).exp(), 0));
+            }
+            write_day(&prod, ref_id, day, &r);
+            if !(drop_next_day && k == 2) {
+                write_day(&prod, id, day, &c);
+            }
+            if k == 1 {
+                write_day(&stg, id, day, &st);
+            }
+        }
+        let d: NaiveDate = "2026-12-15".parse().unwrap();
+        let cfg = JumpCfg { ref_root: prod.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: None, edge_tol_ms: 60_000, lag_ms: 0, seam_root: Some(prod.clone()) };
+        let r = check(&stg, id, Some(d), Some(d), 60_000, 60_000, Some(&cfg), 10, 100, &[]).unwrap();
+        std::fs::remove_dir_all(&prod).ok();
+        std::fs::remove_dir_all(&stg).ok();
+        r
+    }
+
+    #[test]
+    fn seams_pass_a_staged_day_at_the_prod_level() {
+        let r = seam_case(0.0, false);
+        let seams = r["jump"]["seams"].as_array().unwrap();
+        assert_eq!(seams.len(), 2, "{r}");
+        assert!(seams.iter().all(|s| s["ok"] == true), "{r}");
+        assert_eq!(r["jumps_over_k"], 0, "{r}");
+        assert_eq!(r["ok"], true, "{r}");
+    }
+
+    #[test]
+    fn seams_fail_a_staged_day_offset_from_its_neighbours() {
+        // 30 bp level offset over the whole staged day: every inner step is clean (the
+        // offset cancels), only the two outer stitches see it (thr ~3.7 bp at 2 min).
+        let r = seam_case(30.0, false);
+        let seams = r["jump"]["seams"].as_array().unwrap();
+        assert!(seams.iter().all(|s| s["ok"] == false && s.get("missing").is_none()), "{r}");
+        assert!((seams[0]["excess_bps"].as_f64().unwrap() - 30.0).abs() < 0.5, "{r}");
+        assert_eq!(r["jump"]["seam_jumps"], 2, "{r}");
+        assert_eq!(r["jumps_over_k"], 2, "{r}");
+        assert_eq!(r["ok"], false, "{r}");
+        // without --seam-root the same day passes: the gap this closes
+        let (stg, prod) = (tmp("seam-off-stg"), tmp("seam-off-prod"));
+        let d0 = day_start_ms("2026-12-15".parse().unwrap());
+        let rows: Vec<IndexRecord> = (0..1440).map(|m| rec(61, d0 + m * 60_000, if m % 2 == 0 { 1.003 } else { 1.002_98 }, 0)).collect();
+        let refs: Vec<IndexRecord> = (0..1440).map(|m| rec(62, d0 + m * 60_000, if m % 2 == 0 { 1.000_01 } else { 0.999_99 }, 0)).collect();
+        write_day(&stg, 61, "2026-12-15", &rows);
+        write_day(&prod, 62, "2026-12-15", &refs);
+        let d: NaiveDate = "2026-12-15".parse().unwrap();
+        let cfg = JumpCfg { ref_root: prod.clone(), ref_id: 62, k: 10.0, step_ms: 60_000, sigma: None, edge_tol_ms: 60_000, lag_ms: 0, seam_root: None };
+        let off = check(&stg, 61, Some(d), Some(d), 60_000, 60_000, Some(&cfg), 10, 100, &[]).unwrap();
+        assert_eq!(off["ok"], true, "{off}");
+        assert!(off["jump"].get("seams").is_none(), "{off}");
+        std::fs::remove_dir_all(&stg).ok();
+        std::fs::remove_dir_all(&prod).ok();
+    }
+
+    #[test]
+    fn seam_without_a_neighbour_day_fails_missing() {
+        let r = seam_case(0.0, true);
+        let seams = r["jump"]["seams"].as_array().unwrap();
+        assert_eq!(seams[0]["ok"], true, "{r}");
+        assert_eq!(seams[1]["ok"], false, "{r}");
+        assert!(seams[1]["missing"].is_string(), "{r}");
+        assert_eq!(r["seam_missing"], 1, "{r}");
+        assert_eq!(r["ok"], false, "{r}");
+    }
+
     // ---- --jump-ref-lag-ms (12-21: on-chain cbBTC lags 1-min BTC/USD spikes) ----
 
     /// sigma of the 12-21 CBBTC staging check (BTC/USD ref, 12-15..12-18): K=10
@@ -1308,6 +1460,7 @@ mod tests {
             sigma: Some(CBBTC_1221_SIGMA),
             edge_tol_ms: 60_000,
             lag_ms,
+            seam_root: None,
         }
     }
 
