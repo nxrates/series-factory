@@ -35,6 +35,13 @@
 # neighbour days, so a level offset at the outer stitch fails like an inner one.
 # Each passing check prints its jumps / lag_excused / seam counts.
 #
+# Level (r6): the staging check also runs --level-root $DATA --level-bridge-id REF: the
+# staged series' ratio to its reference against the live prod ratio on every overlapping
+# minute (12-15 before the gap, 12-18 after ~21:5x), so a constant level offset or a
+# live|backfill stitch inside a partly live day fails (K * sigma * sqrt(t), sigma of the
+# live ratio over the 7 days before FROM). The staging check refuses a JSON without an ok
+# level block; preview and prod (prod wins on overlap) only repeat it trivially.
+#
 # --commit REQUIRES --ref-map <file> (ticker_id=ref_id or asset=ref_id lines;
 # "-" = explicitly no reference, not allowed in commit mode).
 # Every asset in --commit mode must have a nonzero reference; the script fails
@@ -129,8 +136,9 @@ ref_for_id() { # ticker_id -> ref_id from --ref-map ("-" or missing = empty); as
   done < "$REF_MAP"
   return 1
 }
-check_series() { # root id ref_id [allow-days-file]   (uses $A for --ref-lag)
+check_series() { # root id ref_id [allow-days-file] [level]   (uses $A for --ref-lag)
   local extra=(--ref-ticker-id "$3" --ref-root "$DATA" --seam-root "$DATA")
+  [[ "${5:-}" == level ]] && extra+=(--level-root "$DATA" --level-bridge-id "$3")
   [[ -n "${LAG[${A^^}]:-}" ]] && extra+=(--jump-ref-lag-ms "${LAG[${A^^}]}")
   for cid in "${CURVE_IDS[@]}"; do extra+=(--curve-only-ticker "$cid"); done
   [[ -n "${4:-}" ]] && extra+=(--allow-days "$4")
@@ -149,7 +157,12 @@ assert int(j.get("jumps_over_k",0) or 0)==0, f"{label} {asset}: jumps_over_k={j.
 assert r.get("ok") is True, f"{label} {asset}: ok != true: {json.dumps(r)[:800]}"
 seams=j.get("seams")
 assert isinstance(seams,list) and len(seams)==2 and all(s.get("ok") is True for s in seams), f"{label} {asset}: seams not both checked ok: {seams}"
-print(f"   {label} {asset}: ok jumps=0 lag_excused={j.get('lag_excused', 0)} seams=2 ok")
+lv=""
+if label=="staging":
+    l=r.get("level")
+    assert isinstance(l,dict) and l.get("ok") is True and int(l.get("points",0) or 0)>0, f"{label} {asset}: level not checked ok: {json.dumps(l)[:800]}"
+    lv=f" level max={l['max_abs_bps']:.2f}bp mean={l['mean_bps']:.2f}bp thr={l['threshold_bps']:.2f}bp points={l['points']} stitches={len(l.get('stitches') or [])}"
+print(f"   {label} {asset}: ok jumps=0 lag_excused={j.get('lag_excused', 0)} seams=2 ok{lv}")
 PY
 }
 restore_hint() { # snap-dir prod-dir created-list ticker-id
@@ -213,7 +226,7 @@ PY
   echo "   continuity-check staging $A ($ID)"
   # set -e would abort on a nonzero continuity-check before the message below;
   # capture the status so a failing check always names itself.
-  rc=0; check_series "$OUT" "$ID" "$REF" "$ALLOW" > "$TMPD/continuity-${A}-staging.json" || rc=$?
+  rc=0; check_series "$OUT" "$ID" "$REF" "$ALLOW" level > "$TMPD/continuity-${A}-staging.json" || rc=$?
   if (( rc != 0 )) || ! assert_jump_ok "$TMPD/continuity-${A}-staging.json" "$A" staging; then
     echo "staging check FAILED for $A (continuity-check rc=$rc)" >&2
     cat "$TMPD/continuity-${A}-staging.json" >&2; exit 1

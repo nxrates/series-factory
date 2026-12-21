@@ -13,7 +13,9 @@
 #   * --allow-sparse / --ref-lag / --allow-empty-legs reach only the listed assets
 #     (default strict), bad --ref-lag values are refused;
 #   * onchain-backfill converts quotes by the --data-root NXR series (--bridge-root);
-#   * every check passes --seam-root $DATA and the script refuses a check without two ok seams.
+#   * every check passes --seam-root $DATA and the script refuses a check without two ok seams;
+#   * the staging check (only) passes --level-root $DATA --level-bridge-id REF and the script
+#     refuses a staging check without an ok level block.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 SCRIPT="$HERE/backfill-manifest-1218.sh"
@@ -39,7 +41,10 @@ if [[ "$root" == "${STUB_FAIL_ROOT:-/nonexistent}" || ( -n "${STUB_FAIL_PREVIEW:
   echo '[{"ok": false, "jump": {"jumps_over_k": 0}, "ref_missing": 0}]'; exit 1
 fi
 if [[ -n "${STUB_NO_SEAMS:-}" ]]; then echo '[{"ok": true, "jump": {"jumps_over_k": 0}, "ref_missing": 0}]'; exit 0; fi
-echo '[{"ok": true, "jump": {"jumps_over_k": 0, "seams": [{"edge": "lead", "ok": true}, {"edge": "trail", "ok": true}]}, "ref_missing": 0}]'
+lv=', "level": {"ok": true, "points": 5, "max_abs_bps": 0.1, "mean_bps": 0.0, "threshold_bps": 2.0, "stitches": []}'
+[[ -n "${STUB_LEVEL_BAD:-}" ]] && lv=', "level": {"ok": false, "points": 5, "max_abs_bps": 9.0, "mean_bps": 9.0, "threshold_bps": 2.0}'
+[[ -n "${STUB_NO_LEVEL:-}" ]] && lv=''
+echo '[{"ok": true, "jump": {"jumps_over_k": 0, "seams": [{"edge": "lead", "ok": true}, {"edge": "trail", "ok": true}]}, "ref_missing": 0'"$lv"'}]'
 STUB
 # merge stub: preview writes the post-merge days (2026-08-10, 2026-08-11)
 # under --preview-root; --commit rewrites the existing 2026-08-10 shard,
@@ -137,7 +142,9 @@ grep -q -- "--print-ticker-id" "$STUB_ARGS" || fail "id not resolved via --print
 [[ $(grep "^continuity-check" "$STUB_ARGS" | grep -c -- "--seam-root $DATA") == 3 ]] || fail "a check lacks --seam-root $DATA: $(cat "$STUB_ARGS")"
 grep "^onchain-backfill" "$STUB_ARGS" | grep -v -- "--print-ticker-id" | grep -q -- "--bridge-root $DATA" || fail "bridge not the --data-root series: $(cat "$STUB_ARGS")"
 has "ok jumps=0 lag_excused=0 seams=2 ok"
+has "staging GHO: ok jumps=0 lag_excused=0 seams=2 ok level max=0.10bp"
 [[ $(grep -c "^continuity-check" "$STUB_ARGS") == 3 ]] || fail "expected 3 continuity checks"
+[[ $(grep "^continuity-check" "$STUB_ARGS" | grep -c -- "--level-root $DATA --level-bridge-id 9") == 1 ]] || fail "level only on staging, bridge = ref: $(cat "$STUB_ARGS")"
 
 # 7. --ref-lag cbbtc=180000 + --allow-sparse GHO: each reaches its asset only,
 # the lag in all three CBBTC checks (staging, preview, prod).
@@ -186,5 +193,14 @@ rc=0; STUB_NO_SEAMS=1 STUB_LOG="$T/merge10.log" run "$OUT" "$DATA" || rc=$?
 has "staging check FAILED"
 [[ ! -e "$T/merge10.log" ]] || fail "seamless check reached the prod merge"
 [[ ! -d "$OUT/.prod-snapshot" ]] || fail "seamless check reached the snapshot"
+
+# 11. A staging check whose level block is missing or not ok fails before the merge.
+for v in STUB_NO_LEVEL STUB_LEVEL_BAD; do
+  OUT="$T/out11$v"; DATA="$T/data11$v"; mkdir -p "$DATA"; export STUB_ARGS="$T/args11.txt"; : > "$STUB_ARGS"
+  rc=0; env "$v=1" STUB_LOG="$T/merge11.log" bash -c "$(declare -f run); T='$T' SCRIPT='$SCRIPT'; run '$OUT' '$DATA'" || rc=$?
+  [[ $rc != 0 ]] || fail "$v: a staging check without an ok level must fail"
+  has "level not checked ok"
+  [[ ! -e "$T/merge11.log" ]] || fail "$v: reached the prod merge"
+done
 unset STUB_ARGS
-echo "backfill-manifest-1218.test.sh: 10 scenarios ok"
+echo "backfill-manifest-1218.test.sh: 11 scenarios ok"
