@@ -43,6 +43,15 @@
 //!   (`legs_excluded`) instead of failing the asset (DOLA's dead ethereum uniswap-v4 pool).
 //! * Heartbeat: a record is emitted on a mid change and at most 5 s apart. Header provider 0
 //!   (composite), flags BACKFILL | NO_BOOK | CONF_ACTIVE.
+//! * A bridge series holding any BACKFILL-flagged row in the loaded days is refused: a
+//!   backfill never converts through another backfill. (Provider 0 alone is not a backfill
+//!   mark: the live aggregator also writes provider 0, `AGGREGATOR_PROVIDER_ID`.)
+//!
+//! `--pool-csv CHAIN:POOL:BASE:QUOTE` (r6, independent level references): no backfill; writes
+//! `<out-root>/pool-<CHAIN>-<POOL>.csv` (`ts_ms,price`, base in quote after each v3 `Swap`,
+//! `[from - 1 d, to + 1 d)`) for one Uniswap-v3-style pool named on the command line, not in
+//! config (token0/token1 checked on-chain against BASE/QUOTE). continuity-check
+//! `--level-ref-csv` compares a series' ratio to its bridge with it.
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{NaiveDate, Utc};
@@ -167,6 +176,10 @@ struct Args {
     /// Name of the env var holding the HyperSync key (name only; the value is never logged).
     #[arg(long, default_value = "HYPERSYNC_API_KEY")]
     hs_key_env: String,
+    /// `CHAIN:POOL:BASE_TOKEN:QUOTE_TOKEN` of one v3 pool: dump its swap prices as CSV and exit
+    /// (module doc). `--asset` is then only a label.
+    #[arg(long)]
+    pool_csv: Option<String>,
 }
 
 // ---------- pure helpers ----------
@@ -1042,17 +1055,22 @@ fn load_bridge(root: &Path, sym: &str, from_ms: u64, to_ms: u64, start: u64, lo:
     let id = nxr_sdk::try_resolve_ticker_id(&ticker).ok_or_else(|| anyhow!("{ticker}: no MITCH id"))?;
     let dir = idx_dir(root, id);
     let (d0, d1) = (ts_ms_to_utc_date(from_ms as i64), ts_ms_to_utc_date(to_ms.saturating_sub(1) as i64));
-    let mut rows: Vec<(u64, f64)> = vec![];
+    let (mut rows, mut backfilled): (Vec<(u64, f64)>, usize) = (vec![], 0);
     for (d, p) in list_shards(&dir, "idx").with_context(|| format!("{ticker} bridge: list {}", dir.display()))? {
         if d < d0 || d > d1 {
             continue;
         }
         for r in nxr_sdk::shard::read_shard_aligned::<IndexRecord>(&p)? {
             let (ts, i) = (r.shard_ts_ms(), r.index);
-            if ts >= 0 {
+            if i.flags & FLAG_HISTORICAL_BACKFILL != 0 {
+                backfilled += 1;
+            } else if ts >= 0 {
                 rows.push((ts as u64, (i.bid + i.ask) * 0.5));
             }
         }
+    }
+    if backfilled > 0 {
+        bail!("{ticker} bridge ({id}) under {}: {backfilled} BACKFILL-flagged rows in {d0}..={d1}; a backfill never converts through a backfill", dir.display());
     }
     Quote::new_band(per_second(rows), start, to_ms, lo, hi).with_context(|| format!("{ticker} bridge ({id}) under {}", dir.display()))
 }
@@ -1266,6 +1284,60 @@ fn chain_id(chain: &str) -> Result<u64> {
         .ok_or_else(|| anyhow!("no HyperSync chain id for {chain}"))
 }
 
+/// Price of base in quote after each swap of one v3 pool, from `Swap` data (sqrtPriceX96).
+fn pool_prices(logs: &[(Log, u64)], base_is_t0: bool, d_base: u8, d_quote: u8) -> (Vec<(u64, f64)>, usize) {
+    let (d0, d1) = if base_is_t0 { (d_base, d_quote) } else { (d_quote, d_base) };
+    let mut bad = 0;
+    let out = logs
+        .iter()
+        .filter_map(|(l, ts)| {
+            let px = parse_v3_swap(&l.data).and_then(|(sq, _, _)| v3_price_sqrtpx96(sq, d0, d1, base_is_t0)).filter(|p| p.is_finite() && *p > 0.0);
+            bad += px.is_none() as usize;
+            px.map(|p| (ts * 1000, p))
+        })
+        .collect();
+    (out, bad)
+}
+
+/// `--pool-csv` (module doc).
+fn pool_csv(a: &Args, spec: &str, sec: &nxr_onchain::registry::OnchainSection) -> Result<()> {
+    let parts: Vec<String> = spec.split(':').map(|x| x.trim().to_lowercase()).collect();
+    let [chain, pool, base, quote] = parts.as_slice() else { bail!("--pool-csv wants CHAIN:POOL:BASE_TOKEN:QUOTE_TOKEN") };
+    let hexaddr = |x: &str| x.len() == 42 && x.starts_with("0x") && x[2..].bytes().all(|b| b.is_ascii_hexdigit());
+    if ![pool, base, quote].iter().all(|x| hexaddr(x)) || base == quote {
+        bail!("--pool-csv: POOL, BASE and QUOTE must be distinct 0x addresses");
+    }
+    let rpcs = &sec.chains.get(chain.as_str()).ok_or_else(|| anyhow!("no chain {chain} in config"))?.rpcs;
+    let (t0, t1) = (eth_call(rpcs, pool, "0x0dfe1681")?, eth_call(rpcs, pool, "0xd21220a7")?);
+    let base_is_t0 = match (same_addr(&t0, base) && same_addr(&t1, quote), same_addr(&t0, quote) && same_addr(&t1, base)) {
+        (true, _) => true,
+        (_, true) => false,
+        _ => bail!("{pool}: token0/token1 are not {base}/{quote}"),
+    };
+    let (d_base, d_quote) = (resolve_decimals(rpcs, base)?, resolve_decimals(rpcs, quote)?);
+    let cid = chain_id(chain)?;
+    let (from_ms, end_ms) = (day_start_ms(a.from) as u64 - MS_PER_DAY as u64, (day_start_ms(a.to) + 2 * MS_PER_DAY) as u64);
+    let hs = Hs::new(&a.hs_key_env, a.hs_rps, a.hs_max_retry_secs)?;
+    let h = hs.height(cid)?;
+    let tip = hs.block_ts(cid, h)?.ok_or_else(|| anyhow!("no tip block on chain {cid}"))?;
+    let end_ms = end_ms.min(tip * 1000);
+    let (b0, b1) = (hs.first_block_at(cid, from_ms / 1000, h)?, hs.first_block_at(cid, end_ms / 1000, h)?);
+    let logs = hs.logs(cid, b0, b1, Some(pool.as_str()), &[V3_SWAP, V3_SWAP_PCS], None)?;
+    let (px, bad) = pool_prices(&logs, base_is_t0, d_base, d_quote);
+    if px.is_empty() || bad * 100 > logs.len() {
+        bail!("{pool}: {} swaps, {bad} undecodable: no usable price series", logs.len());
+    }
+    std::fs::create_dir_all(&a.out_root)?;
+    let out = a.out_root.join(format!("pool-{chain}-{pool}.csv"));
+    let mut body = String::from("ts_ms,price\n");
+    for (t, p) in &px {
+        body.push_str(&format!("{t},{p:?}\n"));
+    }
+    std::fs::write(&out, body)?;
+    eprintln!("{} {spec}: {} swaps ({bad} undecodable), base_is_t0={base_is_t0}, decimals {d_base}/{d_quote} -> {}", a.asset, px.len(), out.display());
+    Ok(())
+}
+
 /// Library tracing goes to STDERR: stdout carries only the dry-run /
 /// --print-ticker-id JSON that scripts parse (12-21: nxr_sdk::logging writes to
 /// stdout, and an egress ERROR line ahead of the JSON broke resolve_id).
@@ -1287,6 +1359,9 @@ fn main() -> Result<()> {
     let today = Utc::now().date_naive();
     validate_range(a.from, a.to, today)?;
     let asset = a.asset.to_uppercase();
+    if let Some(spec) = a.pool_csv.as_deref() {
+        return pool_csv(&a, spec, &load_section(&a.config)?);
+    }
     if !ASSETS.contains(&asset.as_str()) {
         bail!("--asset must be one of {ASSETS:?}");
     }
@@ -2311,7 +2386,34 @@ mod tests {
         assert_eq!(per_second(vec![(1000, 1.0), (1000, 2.0), (1500, 3.0), (2000, 4.0)]), vec![(1000, 2.0), (2000, 4.0)]);
         assert!(q.0.len() <= 601, "one row per second: {}", q.0.len());
         assert!(load_bridge(&root, "USDC", day0, day0 + 3_600_000, day0, 0.98, 1.02).is_err(), "ends early");
+        // r6: one BACKFILL-flagged row anywhere in the loaded days refuses the bridge
+        // (provider 0 alone is the live aggregator and stays accepted, as above).
+        let mut bf = rec(day0 + 300_500, 1.0);
+        bf.index.flags = FLAG_HISTORICAL_BACKFILL | FLAG_NO_BOOK;
+        recs.push(bf);
+        recs.sort_by_key(|r| r.shard_ts_ms());
+        std::fs::write(shard_path(&dir, d, "idx"), bytemuck::cast_slice(&recs)).unwrap();
+        let e = load_bridge(&root, "USDC", day0, day0 + 599_000, day0, 0.98, 1.02).unwrap_err();
+        assert!(format!("{e:#}").contains("1 BACKFILL-flagged rows"), "{e:#}");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn pool_csv_prices_follow_token_order_and_decimals() {
+        // sqrtPriceX96 = 2^96 * sqrt(1.0001) with 6/6 decimals: token1 per token0 = 1.0001.
+        let sq = (Q96 * 1.0001f64.sqrt()) as u128;
+        let data = hex::decode(v4_data(sq, 1_000_000, 1).trim_start_matches("0x")).unwrap();
+        let logs = vec![(Log { block: 1, idx: 0, topics: vec![], data: data.clone() }, 100u64), (Log { block: 2, idx: 0, topics: vec![], data: vec![0; 10] }, 112u64)];
+        let (px, bad) = pool_prices(&logs, true, 6, 6);
+        assert_eq!(bad, 1);
+        assert_eq!(px.len(), 1);
+        assert_eq!(px[0].0, 100_000);
+        assert!((px[0].1 - 1.0001).abs() < 1e-9, "{px:?}");
+        let (inv, _) = pool_prices(&logs, false, 6, 6);
+        assert!((inv[0].1 * 1.0001 - 1.0).abs() < 1e-9, "{inv:?}");
+        // 18/6 decimals (WETH-like token0 per USDC-like token1): raw ratio scaled by 1e12.
+        let (sc, _) = pool_prices(&logs, true, 18, 6);
+        assert!((sc[0].1 / 1e12 - 1.0001).abs() < 1e-9, "{sc:?}");
     }
 
     #[test]
