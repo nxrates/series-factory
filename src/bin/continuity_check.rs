@@ -24,12 +24,18 @@
 //!     pool prices trade after the CEX, so a sharp 1-min CEX move shows up in the
 //!     pool a window later. A step over K*sigma*sqrt(t) is excused iff the
 //!     checked return matches the reference return over a LAGGED window
-//!     `[t_prev - d1, t - d2]`, d1/d2 in `[0, L]` on a 5 s grid (`L` itself
+//!     `[t_prev - d1, t - d2]`, d2 in `[0, L]` on a 5 s grid (`L` itself
 //!     included), `t - d2 >= t_prev - d1`, within the same threshold. That is
-//!     the model "checked(t) = ref(t - d(t)), 0 <= d <= L". A bad print / spike /
-//!     level shift has no lagged reference move to match and still fails.
-//!     Excused steps are reported as `lag_excused` (+ `lag_examples`), never
-//!     silently.
+//!     the model "checked(t) = ref(t - d(t)), 0 <= d <= L" with ONE lag path:
+//!     d1 is the lag the previous step ended on (d(t_prev)), so consecutive
+//!     reference windows tile time and one CEX move can be claimed by at most
+//!     one checked step. While d > 0 every step is matched on the lagged path
+//!     (never on the unlagged window, which would skip `[t_prev - d, t_prev]`);
+//!     a lag still open at the range end must not hide a reference move over
+//!     the open tail. A bad print / spike / level shift, a second checked move
+//!     reusing one CEX move, or a pool that follows a CEX wick and never comes
+//!     back all still fail. Steps that fail the unlagged check but match the
+//!     lagged path are reported as `lag_excused` (+ `lag_examples`).
 //!
 //! Exit 0 clean, 1 violations. Read-only; safe on a live root copy.
 //!
@@ -146,26 +152,26 @@ struct JumpCfg {
 /// Grid of the lagged-window search (ms).
 const LAG_GRID_MS: i64 = 5_000;
 
-/// Smallest |checked - ln(r(t - d2) / r(t_prev - d1))| over d1, d2 in [0, lag]
+/// Smallest |checked - ln(r(t - d2) / r(t_prev - d1))| over d2 in [0, lag]
 /// (LAG_GRID_MS grid, lag itself included) with a non-negative reference
-/// window. Returns (excess, d1, d2); None if no lagged pair has reference rows.
-fn lagged_excess(checked: f64, ref_rows: &[Row], t_prev: i64, t: i64, lag: i64, tol_ms: i64) -> Option<(f64, i64, i64)> {
+/// window. `d1` is fixed: the lag the previous step ended on (one lag path, so
+/// reference windows never overlap and a CEX move is claimed at most once).
+/// Returns (excess, d2); None if no lagged window has reference rows.
+fn lagged_excess(checked: f64, ref_rows: &[Row], t_prev: i64, t: i64, d1: i64, lag: i64, tol_ms: i64) -> Option<(f64, i64)> {
     let mut ds: Vec<i64> = (0..=lag / LAG_GRID_MS).map(|k| k * LAG_GRID_MS).collect();
     if ds.last() != Some(&lag) {
         ds.push(lag);
     }
-    let mut best: Option<(f64, i64, i64)> = None;
-    for &d1 in &ds {
-        let Some(rp) = mid_at_tol(ref_rows, t_prev - d1, tol_ms).filter(|v| *v > 0.0) else { continue };
-        for &d2 in &ds {
-            if t - d2 < t_prev - d1 || ref_uncovered_steps(ref_rows, t_prev - d1, t - d2, tol_ms) {
-                continue;
-            }
-            let Some(rc) = mid_at_tol(ref_rows, t - d2, tol_ms).filter(|v| *v > 0.0) else { continue };
-            let ex = (checked - (rc / rp).ln()).abs();
-            if best.is_none_or(|b| ex < b.0) {
-                best = Some((ex, d1, d2));
-            }
+    let rp = mid_at_tol(ref_rows, t_prev - d1, tol_ms).filter(|v| *v > 0.0)?;
+    let mut best: Option<(f64, i64)> = None;
+    for &d2 in &ds {
+        if t - d2 < t_prev - d1 || ref_uncovered_steps(ref_rows, t_prev - d1, t - d2, tol_ms) {
+            continue;
+        }
+        let Some(rc) = mid_at_tol(ref_rows, t - d2, tol_ms).filter(|v| *v > 0.0) else { continue };
+        let ex = (checked - (rc / rp).ln()).abs();
+        if best.is_none_or(|b| ex < b.0) {
+            best = Some((ex, d2));
         }
     }
     best
@@ -343,6 +349,8 @@ fn jump_check(
     };
     let mut t_prev = t0;
     let mut c_prev = mid_at(rows, t_prev);
+    // Current lag d(t_prev) of the single lag path (0 = in step with the reference).
+    let mut d_prev = 0i64;
     // Cursor over in-range rows for step-0 mode: index advances monotonically,
     // giving O(n log n) total (one partition_point + linear scan) instead of O(n^2).
     let mut cursor = rows.partition_point(|r| r.ts < range_start);
@@ -374,21 +382,29 @@ fn jump_check(
                 let thr = cfg.k * sigma * dt_days.sqrt();
                 let excess_bps = excess * 1e4;
                 max_excess_bps = max_excess_bps.max(excess_bps);
-                let lagged = (excess > thr && cfg.lag_ms > 0)
-                    .then(|| lagged_excess(checked, ref_rows, t_prev, t, cfg.lag_ms, cfg.edge_tol_ms))
+                // On the lag path (d_prev > 0) the unlagged window is not a valid
+                // match: it would skip reference [t_prev - d_prev, t_prev].
+                let strict_ok = d_prev == 0 && excess <= thr;
+                let lagged = (!strict_ok && cfg.lag_ms > 0)
+                    .then(|| lagged_excess(checked, ref_rows, t_prev, t, d_prev, cfg.lag_ms, cfg.edge_tol_ms))
                     .flatten()
-                    .filter(|(ex, _, _)| *ex <= thr);
-                if let Some((ex, d1, d2)) = lagged {
-                    lag_excused += 1;
-                    if lag_examples.len() < max_examples {
-                        lag_examples.push(serde_json::json!({
-                            "from_ms": t_prev, "to_ms": t, "checked_bps": checked * 1e4,
-                            "ref_bps": reference * 1e4, "excess_bps": excess_bps,
-                            "lagged_excess_bps": ex * 1e4, "lag_from_ms": d1, "lag_to_ms": d2,
-                            "threshold_bps": thr * 1e4,
-                        }));
+                    .filter(|(ex, _)| *ex <= thr);
+                if strict_ok {
+                } else if let Some((ex, d2)) = lagged {
+                    if excess > thr {
+                        lag_excused += 1;
+                        if lag_examples.len() < max_examples {
+                            lag_examples.push(serde_json::json!({
+                                "from_ms": t_prev, "to_ms": t, "checked_bps": checked * 1e4,
+                                "ref_bps": reference * 1e4, "excess_bps": excess_bps,
+                                "lagged_excess_bps": ex * 1e4, "lag_from_ms": d_prev, "lag_to_ms": d2,
+                                "threshold_bps": thr * 1e4,
+                            }));
+                        }
                     }
-                } else if excess > thr {
+                    d_prev = d2;
+                } else {
+                    d_prev = 0;
                     jumps += 1;
                     if examples.len() < max_examples {
                         examples.push(serde_json::json!({
@@ -399,16 +415,43 @@ fn jump_check(
                     }
                 }
             }
-            _ => ref_missing += 1,
+            _ => {
+                ref_missing += 1;
+                d_prev = 0;
+            }
         }
         t_prev = t;
         c_prev = c_cur;
+    }
+    // Lag still open at the end: the checked series has not yet shown reference
+    // [t1 - d, t1]. A move over that tail cannot be excused -> count a jump.
+    let mut lag_open_ms = 0i64;
+    if d_prev > 0 {
+        lag_open_ms = d_prev;
+        match (mid_at_tol(ref_rows, t_prev - d_prev, cfg.edge_tol_ms), mid_at_tol(ref_rows, t_prev, cfg.edge_tol_ms)) {
+            (Some(a), Some(b)) if a > 0.0 && b > 0.0 => {
+                let tail = (b / a).ln().abs();
+                let thr = cfg.k * sigma * (d_prev as f64 / MS_PER_DAY as f64).sqrt();
+                if tail > thr {
+                    jumps += 1;
+                    if examples.len() < max_examples {
+                        examples.push(serde_json::json!({
+                            "from_ms": t_prev - d_prev, "to_ms": t_prev, "dt_ms": d_prev,
+                            "checked_bps": 0.0, "ref_bps": (b / a).ln() * 1e4,
+                            "excess_bps": tail * 1e4, "threshold_bps": thr * 1e4, "lag_open_tail": true,
+                        }));
+                    }
+                }
+            }
+            _ => ref_missing += 1,
+        }
     }
     serde_json::json!({
         "ref_ticker_id": cfg.ref_id, "step_ms": step, "k": cfg.k,
         "sigma_daily": sigma, "jumps_over_k": jumps, "max_excess_bps": max_excess_bps,
         "ref_missing": ref_missing, "examples": examples,
         "ref_lag_ms": cfg.lag_ms, "lag_excused": lag_excused, "lag_examples": lag_examples,
+        "lag_open_ms": lag_open_ms,
     })
 }
 
@@ -1352,14 +1395,87 @@ mod tests {
         let refs: Vec<Row> = (0..600).map(|s| row(t0 + s * 1000, if s >= 300 { 101.0 } else { 100.0 })).collect();
         // checked +1% over [t0+300s, t0+360s]; ref +1% at t0+300s.
         let checked = (101.0f64 / 100.0).ln();
-        let (ex, d1, d2) = lagged_excess(checked, &refs, t0 + 300_000, t0 + 360_000, 60_000, 60_000).unwrap();
-        assert!(ex < 1e-12 && d1 > 0 && d2 <= d1 + 60_000, "({ex}, {d1}, {d2})");
+        // Path already lagging 10 s: window [t0+290s, t0+360s - d2] holds the move.
+        let (ex, d2) = lagged_excess(checked, &refs, t0 + 300_000, t0 + 360_000, 10_000, 60_000, 60_000).unwrap();
+        assert!(ex < 1e-12 && d2 <= 60_000, "({ex}, {d2})");
+        // In step (d1 = 0): window starts at t0+300s, after the move -> no match.
+        let (ex0, _) = lagged_excess(checked, &refs, t0 + 300_000, t0 + 360_000, 0, 60_000, 60_000).unwrap();
+        assert!((ex0 - checked).abs() < 1e-12, "{ex0}");
         // lag 0 grid = {0}: only the unlagged window.
-        let (ex0, d1, d2) = lagged_excess(checked, &refs, t0 + 300_000, t0 + 360_000, 0, 60_000).unwrap();
-        assert!((ex0 - checked).abs() < 1e-12 && d1 == 0 && d2 == 0);
+        let (ex0, d2) = lagged_excess(checked, &refs, t0 + 300_000, t0 + 360_000, 0, 0, 60_000).unwrap();
+        assert!((ex0 - checked).abs() < 1e-12 && d2 == 0);
         // grid includes the lag itself when not a multiple of the grid.
-        let (_, d1, _) = lagged_excess(checked, &refs, t0 + 306_000, t0 + 366_000, 7_000, 60_000).unwrap();
-        assert_eq!(d1, 7_000);
+        let flat = 0.0f64;
+        let (_, d2) = lagged_excess(flat, &refs, t0 + 250_000, t0 + 306_000, 0, 7_000, 60_000).unwrap();
+        assert_eq!(d2, 7_000);
+    }
+
+    /// 1 s rows: reference +`jump_bps` once at second `jump_s`; checked steps
+    /// +`step_bps` at each second in `chk_steps` (cumulative).
+    fn multi_pair(t0: i64, secs: i64, jump_s: i64, jump_bps: f64, chk_steps: &[(i64, f64)]) -> (Vec<Row>, Vec<Row>) {
+        let wig = |s: i64| if s % 2 == 0 { 1.000_01 } else { 0.999_99 };
+        let refs = (0..secs)
+            .map(|s| row(t0 + s * 1000, 100_000.0 * wig(s) * if s >= jump_s { (jump_bps * 1e-4).exp() } else { 1.0 }))
+            .collect();
+        let chk = (0..secs)
+            .map(|s| {
+                let lvl: f64 = chk_steps.iter().filter(|(at, _)| s >= *at).map(|(_, b)| b * 1e-4).sum();
+                row(t0 + s * 1000, 100_000.0 * wig(s) * lvl.exp())
+            })
+            .collect();
+        (chk, refs)
+    }
+
+    #[test]
+    fn ref_lag_never_lets_two_steps_claim_one_cex_move() {
+        let t0 = day_start_ms("2026-12-18".parse().unwrap());
+        for lag in [120_000, 300_000] {
+            // ref +114 bp once at 1800 s; checked +114 bp at 1830 s AND 1890 s
+            // (lasting +114 bp offset).
+            let (chk, refs) = multi_pair(t0, 3600, 1800, 114.0, &[(1830, 114.0), (1890, 114.0)]);
+            let r = run_jump(&chk, &refs, lag);
+            assert!(r["jumps_over_k"].as_u64().unwrap() >= 1, "double claim must fail at lag {lag}: {r}");
+            // three steps of +114 bp (lasting +228 bp offset).
+            let (chk, refs) = multi_pair(t0, 3600, 1800, 114.0, &[(1830, 114.0), (1890, 114.0), (1950, 114.0)]);
+            let r = run_jump(&chk, &refs, lag);
+            assert!(r["jumps_over_k"].as_u64().unwrap() >= 2, "triple claim must fail at lag {lag}: {r}");
+            // the honest single follow is still excused.
+            let (chk, refs) = multi_pair(t0, 3600, 1800, 114.0, &[(1830, 114.0)]);
+            let r = run_jump(&chk, &refs, lag);
+            assert_eq!(r["jumps_over_k"], 0, "single lagged follow at lag {lag}: {r}");
+        }
+    }
+
+    #[test]
+    fn ref_lag_fails_a_pool_that_follows_a_cex_wick_and_never_returns() {
+        let t0 = day_start_ms("2026-12-18".parse().unwrap());
+        // ref wick: +114 bp at 1800 s, back at 1830 s. Checked: +114 bp at 1830 s, stays.
+        let wig = |s: i64| if s % 2 == 0 { 1.000_01 } else { 0.999_99 };
+        let refs: Vec<Row> = (0..3600)
+            .map(|s| row(t0 + s * 1000, 100_000.0 * wig(s) * if (1800..1830).contains(&s) { (114e-4f64).exp() } else { 1.0 }))
+            .collect();
+        let chk: Vec<Row> = (0..3600)
+            .map(|s| row(t0 + s * 1000, 100_000.0 * wig(s) * if s >= 1830 { (114e-4f64).exp() } else { 1.0 }))
+            .collect();
+        for lag in [120_000, 300_000] {
+            let r = run_jump(&chk, &refs, lag);
+            assert!(r["jumps_over_k"].as_u64().unwrap() >= 1, "wick w/o return must fail at lag {lag}: {r}");
+        }
+        // ...while a pool that follows the whole wick late passes.
+        let chk2: Vec<Row> = (0..3600)
+            .map(|s| row(t0 + s * 1000, 100_000.0 * wig(s) * if (1840..1870).contains(&s) { (114e-4f64).exp() } else { 1.0 }))
+            .collect();
+        let r = run_jump(&chk2, &refs, 120_000);
+        assert_eq!(r["jumps_over_k"], 0, "late but complete wick follow: {r}");
+    }
+
+    #[test]
+    fn ref_lag_open_at_range_end_cannot_hide_a_tail_move() {
+        let t0 = day_start_ms("2026-12-18".parse().unwrap());
+        // ref jumps 30 s before the last step; checked never follows (range ends).
+        let (chk, refs) = multi_pair(t0, 3601, 3570, 114.0, &[]);
+        let r = run_jump(&chk, &refs, 120_000);
+        assert!(r["jumps_over_k"].as_u64().unwrap() >= 1, "{r}");
     }
 
     /// Lag tolerance proposed for CBBTC vs BTC/USD (`--ref-lag CBBTC=120000`).
