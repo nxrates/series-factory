@@ -19,6 +19,17 @@
 //!     whose first row is at most max_gap after range/start (live per-day shards
 //!     are stamped at cycle now, backfill rows start at day_start) is seeded from
 //!     that first row; a later first row (> max_gap, e.g. 1 h) still fails.
+//!   * `--jump-ref-lag-ms L` (default 0 = strict, unchanged): ONLY for a
+//!     wrapped/on-chain series checked against a CEX reference (cbBTC vs BTC/USD):
+//!     pool prices trade after the CEX, so a sharp 1-min CEX move shows up in the
+//!     pool a window later. A step over K*sigma*sqrt(t) is excused iff the
+//!     checked return matches the reference return over a LAGGED window
+//!     `[t_prev - d1, t - d2]`, d1/d2 in `[0, L]` on a 5 s grid (`L` itself
+//!     included), `t - d2 >= t_prev - d1`, within the same threshold. That is
+//!     the model "checked(t) = ref(t - d(t)), 0 <= d <= L". A bad print / spike /
+//!     level shift has no lagged reference move to match and still fails.
+//!     Excused steps are reported as `lag_excused` (+ `lag_examples`), never
+//!     silently.
 //!
 //! Exit 0 clean, 1 violations. Read-only; safe on a live root copy.
 //!
@@ -87,6 +98,10 @@ struct Args {
     /// Override reference volatility sigma (log units per sqrt(day)).
     #[arg(long)]
     jump_sigma: Option<f64>,
+    /// Reference lag tolerance (ms) for the jump check; 0 = strict. Only for a
+    /// wrapped/on-chain series vs a CEX reference (see module doc). Max 600000.
+    #[arg(long, default_value_t = 0)]
+    jump_ref_lag_ms: u64,
     /// File of YYYY-MM-DD lines: days tolerated missing in the checked root
     /// (staging partial root). Reported as allowed_missing_shards; any other
     /// missing day still fails. Reference shards are never tolerated.
@@ -124,6 +139,36 @@ struct JumpCfg {
     step_ms: u64,
     sigma: Option<f64>,
     edge_tol_ms: i64,
+    /// 0 = strict. See `--jump-ref-lag-ms`.
+    lag_ms: i64,
+}
+
+/// Grid of the lagged-window search (ms).
+const LAG_GRID_MS: i64 = 5_000;
+
+/// Smallest |checked - ln(r(t - d2) / r(t_prev - d1))| over d1, d2 in [0, lag]
+/// (LAG_GRID_MS grid, lag itself included) with a non-negative reference
+/// window. Returns (excess, d1, d2); None if no lagged pair has reference rows.
+fn lagged_excess(checked: f64, ref_rows: &[Row], t_prev: i64, t: i64, lag: i64, tol_ms: i64) -> Option<(f64, i64, i64)> {
+    let mut ds: Vec<i64> = (0..=lag / LAG_GRID_MS).map(|k| k * LAG_GRID_MS).collect();
+    if ds.last() != Some(&lag) {
+        ds.push(lag);
+    }
+    let mut best: Option<(f64, i64, i64)> = None;
+    for &d1 in &ds {
+        let Some(rp) = mid_at_tol(ref_rows, t_prev - d1, tol_ms).filter(|v| *v > 0.0) else { continue };
+        for &d2 in &ds {
+            if t - d2 < t_prev - d1 || ref_uncovered_steps(ref_rows, t_prev - d1, t - d2, tol_ms) {
+                continue;
+            }
+            let Some(rc) = mid_at_tol(ref_rows, t - d2, tol_ms).filter(|v| *v > 0.0) else { continue };
+            let ex = (checked - (rc / rp).ln()).abs();
+            if best.is_none_or(|b| ex < b.0) {
+                best = Some((ex, d1, d2));
+            }
+        }
+    }
+    best
 }
 
 fn day_bounds(from: Option<NaiveDate>, to: Option<NaiveDate>) -> (Option<i64>, Option<i64>) {
@@ -271,12 +316,15 @@ fn jump_check(
             "ref_ticker_id": cfg.ref_id, "step_ms": step, "k": cfg.k,
             "sigma_daily": sigma, "jumps_over_k": 0, "max_excess_bps": 0.0,
             "ref_missing": 1, "ref_sigma_missing": true, "examples": [],
+            "ref_lag_ms": cfg.lag_ms, "lag_excused": 0, "lag_examples": [],
         });
     }
     let mut jumps = 0u64;
     let mut max_excess_bps = 0.0f64;
     let mut examples = vec![];
     let mut ref_missing = 0u64;
+    let mut lag_excused = 0u64;
+    let mut lag_examples = vec![];
     let (mut first, mut last) = (None, None);
     for r in rows {
         if r.ts < range_start || r.ts >= range_end {
@@ -290,6 +338,7 @@ fn jump_check(
             "ref_ticker_id": cfg.ref_id, "step_ms": step, "k": cfg.k,
             "sigma_daily": sigma, "jumps_over_k": 0, "max_excess_bps": 0.0,
             "ref_missing": 0, "examples": [],
+            "ref_lag_ms": cfg.lag_ms, "lag_excused": 0, "lag_examples": [],
         });
     };
     let mut t_prev = t0;
@@ -325,7 +374,21 @@ fn jump_check(
                 let thr = cfg.k * sigma * dt_days.sqrt();
                 let excess_bps = excess * 1e4;
                 max_excess_bps = max_excess_bps.max(excess_bps);
-                if excess > thr {
+                let lagged = (excess > thr && cfg.lag_ms > 0)
+                    .then(|| lagged_excess(checked, ref_rows, t_prev, t, cfg.lag_ms, cfg.edge_tol_ms))
+                    .flatten()
+                    .filter(|(ex, _, _)| *ex <= thr);
+                if let Some((ex, d1, d2)) = lagged {
+                    lag_excused += 1;
+                    if lag_examples.len() < max_examples {
+                        lag_examples.push(serde_json::json!({
+                            "from_ms": t_prev, "to_ms": t, "checked_bps": checked * 1e4,
+                            "ref_bps": reference * 1e4, "excess_bps": excess_bps,
+                            "lagged_excess_bps": ex * 1e4, "lag_from_ms": d1, "lag_to_ms": d2,
+                            "threshold_bps": thr * 1e4,
+                        }));
+                    }
+                } else if excess > thr {
                     jumps += 1;
                     if examples.len() < max_examples {
                         examples.push(serde_json::json!({
@@ -345,6 +408,7 @@ fn jump_check(
         "ref_ticker_id": cfg.ref_id, "step_ms": step, "k": cfg.k,
         "sigma_daily": sigma, "jumps_over_k": jumps, "max_excess_bps": max_excess_bps,
         "ref_missing": ref_missing, "examples": examples,
+        "ref_lag_ms": cfg.lag_ms, "lag_excused": lag_excused, "lag_examples": lag_examples,
     })
 }
 
@@ -568,6 +632,9 @@ fn main() -> Result<()> {
     if a.jump_step_ms == 0 && a.jump_sigma.is_none() {
         bail!("--jump-step-ms 0 requires --jump-sigma (step-0 sigma cannot be derived from a stepped reference)");
     }
+    if a.jump_ref_lag_ms > 600_000 {
+        bail!("--jump-ref-lag-ms must be <= 600000 (10 min)");
+    }
     if let Some(sg) = a.jump_sigma {
         if !(sg > 0.0) || !sg.is_finite() {
             bail!("--jump-sigma must be positive and finite");
@@ -594,6 +661,7 @@ fn main() -> Result<()> {
             step_ms: a.jump_step_ms,
             sigma: a.jump_sigma,
             edge_tol_ms: max_gap,
+            lag_ms: a.jump_ref_lag_ms as i64,
         });
         let r = check(
             &a.data_root,
@@ -695,7 +763,7 @@ mod tests {
         let d: NaiveDate = day.parse().unwrap();
         let r = check(
             &root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 8.0, step_ms: 60_000, sigma: None, edge_tol_ms: 60_000 }),
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 8.0, step_ms: 60_000, sigma: None, edge_tol_ms: 60_000, lag_ms: 0 }),
             10, 100, &[],
         ).unwrap();
         assert_eq!(r["duplicate_ts"], 0);
@@ -752,7 +820,7 @@ mod tests {
         // as ref_sigma_missing, which would mask the jump assertion below).
         let r = check(
             &root, bad, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 8.0, step_ms: 10_000, sigma: Some(1e-4), edge_tol_ms: 60_000 }),
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 8.0, step_ms: 10_000, sigma: Some(1e-4), edge_tol_ms: 60_000, lag_ms: 0 }),
             5, 100, &[],
         ).unwrap();
         assert!(r["duplicate_ts"].as_u64().unwrap() >= 1, "{r}");
@@ -835,7 +903,7 @@ mod tests {
         write_day(&root, ref_id, day, &refs);
         let d: NaiveDate = day.parse().unwrap();
         let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
         assert!(r["ref_missing"].as_u64().unwrap() > 0, "late ref must count ref_missing: {r}");
         assert_eq!(r["ok"], false, "{r}");
 
@@ -843,7 +911,7 @@ mod tests {
         let root2 = tmp("emptyref");
         write_day(&root2, id, day, &rows);
         let r2 = check(&root2, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root2.clone(), ref_id: 4242, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root2.clone(), ref_id: 4242, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
         assert!(r2["ref_missing"].as_u64().unwrap() > 0, "{r2}");
         assert_eq!(r2["ok"], false, "{r2}");
         std::fs::remove_dir_all(&root).ok(); std::fs::remove_dir_all(&root2).ok();
@@ -871,7 +939,7 @@ mod tests {
         let from: NaiveDate = "2026-12-06".parse().unwrap();
         let to: NaiveDate = "2026-12-07".parse().unwrap();
         let r = check(&root, id, Some(from), Some(to), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
         assert_eq!(r["ref_missing_shards"].as_array().unwrap().len(), 1, "{r}");
         assert_eq!(r["ok"], false, "{r}");
         std::fs::remove_dir_all(&root).ok();
@@ -913,12 +981,12 @@ mod tests {
         let d: NaiveDate = "2026-12-09".parse().unwrap();
         // sigma None + step 0: main() rejects; check() must fail (ref_sigma_missing), not flag every move / pass.
         let r = check(&root, id, Some(d), Some(d), 3_600_000, 3_600_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: None, edge_tol_ms: 60_000 }), 5, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: None, edge_tol_ms: 60_000, lag_ms: 0 }), 5, 100, &[]).unwrap();
         assert_eq!(r["jump"]["ref_sigma_missing"], true, "{r}");
         assert_eq!(r["ok"], false, "{r}");
         // step 0 WITH sigma: consecutive-row cursor path runs (O(n log n)) and completes fast.
         let r = check(&root, id, Some(d), Some(d), 3_600_000, 3_600_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: Some(0.001), edge_tol_ms: 60_000 }), 5, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: Some(0.001), edge_tol_ms: 60_000, lag_ms: 0 }), 5, 100, &[]).unwrap();
         assert!(r["jump"]["ref_missing"].as_u64().unwrap() == 0, "{r}");
         assert_eq!(r["jump"]["jumps_over_k"].as_u64().unwrap(), 9, "9 consecutive 100bp steps must all flag: {r}");
         std::fs::remove_dir_all(&root).ok();
@@ -961,7 +1029,7 @@ mod tests {
             let d: NaiveDate = day.parse().unwrap();
             for sigma in [None, Some(0.01)] {
                 let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-                    Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma, edge_tol_ms: 60_000 }), 5, 100, &[]).unwrap();
+                    Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma, edge_tol_ms: 60_000, lag_ms: 0 }), 5, 100, &[]).unwrap();
                 assert_eq!(r["ref_missing"].as_u64().unwrap(), 0, "late={late_ms} sigma={sigma:?}: {r}");
                 assert_eq!(r["ok"], true, "late={late_ms} sigma={sigma:?}: {r}");
             }
@@ -994,7 +1062,7 @@ mod tests {
         write_day(&root, ref_id, day, &refs);
         let d: NaiveDate = day.parse().unwrap();
         let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
         assert_eq!(r["jump"]["ref_missing"].as_u64().unwrap(), 0, "off-grid ref covers every step: {r}");
         std::fs::remove_dir_all(&root).ok();
     }
@@ -1048,7 +1116,7 @@ mod tests {
         write_day(&root, ref_id, day, &refs);
         let d: NaiveDate = day.parse().unwrap();
         let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
         assert!(r["ref_missing"].as_u64().unwrap() > 0, "truncated ref tail must fail: {r}");
         assert_eq!(r["ok"], false, "{r}");
         std::fs::remove_dir_all(&root).ok();
@@ -1072,7 +1140,7 @@ mod tests {
         write_day(&root, ref_id, day, &refs);
         let d: NaiveDate = day.parse().unwrap();
         let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
         assert!(r["ref_missing"].as_u64().unwrap() > 0, "interior ref hole must fail: {r}");
         assert_eq!(r["ok"], false, "{r}");
         std::fs::remove_dir_all(&root).ok();
@@ -1095,7 +1163,7 @@ mod tests {
         let d: NaiveDate = day.parse().unwrap();
         let t0 = std::time::Instant::now();
         let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: Some(0.01), edge_tol_ms: 60_000 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 0, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
         let el = t0.elapsed();
         assert!(r["jump"]["step_ms"] == 1000, "{r}");
         assert!(el.as_secs() < 10, "step-0 over {n} rows took {el:?}: row search is not linear");
@@ -1124,7 +1192,7 @@ mod tests {
         write_day(&root, ref_id, day, &refs);
         let d: NaiveDate = day.parse().unwrap();
         let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 60_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
         assert!(r["ref_missing"].as_u64().unwrap() > 0, "90 s ref hole with 60 s step must fail: {r}");
         assert_eq!(r["ok"], false, "{r}");
         std::fs::remove_dir_all(&root).ok();
@@ -1180,5 +1248,117 @@ mod tests {
         let r2 = check(&root, id, Some(from), Some(to), 60_000, 60_000, None, 5, 100, &[]).unwrap();
         assert_eq!(r2["missing_shards"].as_array().unwrap().len(), 1, "{r2}");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    // ---- --jump-ref-lag-ms (12-21: on-chain cbBTC lags 1-min BTC/USD spikes) ----
+
+    /// sigma of the 12-21 CBBTC staging check (BTC/USD ref, 12-15..12-18): K=10
+    /// at 60 s gives the 102.26 bp threshold both excursions crossed.
+    const CBBTC_1221_SIGMA: f64 = 0.03880480542953528;
+
+    fn lag_cfg(lag_ms: i64) -> JumpCfg {
+        JumpCfg {
+            ref_root: PathBuf::new(),
+            ref_id: 2,
+            k: 10.0,
+            step_ms: 60_000,
+            sigma: Some(CBBTC_1221_SIGMA),
+            edge_tol_ms: 60_000,
+            lag_ms,
+        }
+    }
+
+    fn row(ts: i64, mid: f64) -> Row {
+        Row { ts, mid, bid: mid, ask: mid, flags: 0 }
+    }
+
+    /// 1 s rows over [t0, t0 + secs): ref steps +114 bp at second `jump_s`; the
+    /// checked series is the reference delayed by `delay_s` (pure pool lag).
+    fn lagged_pair(t0: i64, secs: i64, jump_s: i64, delay_s: i64) -> (Vec<Row>, Vec<Row>) {
+        let px = |s: i64| {
+            let wiggle = if s % 2 == 0 { 1.000_01 } else { 0.999_99 };
+            let lvl = if s >= jump_s { (114e-4f64).exp() } else { 1.0 };
+            100_000.0 * lvl * wiggle
+        };
+        let refs = (0..secs).map(|s| row(t0 + s * 1000, px(s))).collect();
+        let chk = (0..secs).map(|s| row(t0 + s * 1000, px(s - delay_s))).collect();
+        (chk, refs)
+    }
+
+    fn run_jump(chk: &[Row], refs: &[Row], lag_ms: i64) -> serde_json::Value {
+        let (s, e) = (chk[0].ts, chk.last().unwrap().ts + 1000);
+        jump_check(chk, refs, &lag_cfg(lag_ms), s, e, 20)
+    }
+
+    #[test]
+    fn ref_lag_default_is_strict_and_flags_a_lagged_move() {
+        let t0 = day_start_ms("2026-12-18".parse().unwrap());
+        let (chk, refs) = lagged_pair(t0, 3600, 1800, 60);
+        let r = run_jump(&chk, &refs, 0);
+        assert_eq!(r["jumps_over_k"], 2, "lag 0 must stay strict: {r}");
+        assert_eq!(r["lag_excused"], 0, "{r}");
+        assert_eq!(r["ref_lag_ms"], 0, "{r}");
+    }
+
+    #[test]
+    fn ref_lag_excuses_a_pool_that_follows_the_cex_late() {
+        let t0 = day_start_ms("2026-12-18".parse().unwrap());
+        for delay_s in [20, 45, 60, 90] {
+            let (chk, refs) = lagged_pair(t0, 3600, 1800, delay_s);
+            let r = run_jump(&chk, &refs, 120_000);
+            assert_eq!(r["jumps_over_k"], 0, "delay {delay_s}s within lag 120s: {r}");
+            assert!(r["lag_excused"].as_u64().unwrap() >= 1, "{r}");
+            assert_eq!(r["ref_missing"], 0, "{r}");
+            let ex = &r["lag_examples"][0];
+            assert!(ex["lagged_excess_bps"].as_f64().unwrap() <= ex["threshold_bps"].as_f64().unwrap(), "{r}");
+        }
+        // A delay beyond the tolerance is not excused.
+        let (chk, refs) = lagged_pair(t0, 3600, 1800, 240);
+        let r = run_jump(&chk, &refs, 60_000);
+        assert!(r["jumps_over_k"].as_u64().unwrap() >= 1, "240 s delay vs 60 s lag must fail: {r}");
+    }
+
+    #[test]
+    fn ref_lag_still_fails_a_bad_print_spike_and_a_level_shift() {
+        let t0 = day_start_ms("2026-12-18".parse().unwrap());
+        // 1) one-minute +300 bp bad print (reverts): no lagged CEX move matches.
+        let (mut chk, refs) = lagged_pair(t0, 3600, 1800, 60);
+        for r in chk.iter_mut().filter(|r| (t0 + 2_400_000..t0 + 2_460_000).contains(&r.ts)) {
+            r.mid *= (300e-4f64).exp();
+        }
+        let r = run_jump(&chk, &refs, 120_000);
+        assert_eq!(r["jumps_over_k"], 2, "spike up + down must both fail with lag on: {r}");
+        assert_eq!(r["lag_excused"], 2, "the real lagged move is still excused: {r}");
+        // 2) permanent +250 bp level shift (bad leg / wrong decimals).
+        let (mut chk, refs) = lagged_pair(t0, 3600, 1800, 0);
+        for r in chk.iter_mut().filter(|r| r.ts >= t0 + 3_000_000) {
+            r.mid *= (250e-4f64).exp();
+        }
+        let r = run_jump(&chk, &refs, 300_000);
+        assert_eq!(r["jumps_over_k"], 1, "level shift must fail even at lag 300 s: {r}");
+        // 3) checked moves the WRONG way to a CEX spike (sign flip), ~ the 12-17 shape
+        // doubled: -114 bp while the reference does +114 bp.
+        let (mut chk, refs) = lagged_pair(t0, 3600, 1800, 0);
+        for r in chk.iter_mut().filter(|r| r.ts >= t0 + 1_800_000) {
+            r.mid *= (-228e-4f64).exp();
+        }
+        let r = run_jump(&chk, &refs, 300_000);
+        assert_eq!(r["jumps_over_k"], 1, "opposite move must fail: {r}");
+    }
+
+    #[test]
+    fn lagged_excess_needs_a_forward_reference_window() {
+        let t0 = 1_000_000i64;
+        let refs: Vec<Row> = (0..600).map(|s| row(t0 + s * 1000, if s >= 300 { 101.0 } else { 100.0 })).collect();
+        // checked +1% over [t0+300s, t0+360s]; ref +1% at t0+300s.
+        let checked = (101.0f64 / 100.0).ln();
+        let (ex, d1, d2) = lagged_excess(checked, &refs, t0 + 300_000, t0 + 360_000, 60_000, 60_000).unwrap();
+        assert!(ex < 1e-12 && d1 > 0 && d2 <= d1 + 60_000, "({ex}, {d1}, {d2})");
+        // lag 0 grid = {0}: only the unlagged window.
+        let (ex0, d1, d2) = lagged_excess(checked, &refs, t0 + 300_000, t0 + 360_000, 0, 60_000).unwrap();
+        assert!((ex0 - checked).abs() < 1e-12 && d1 == 0 && d2 == 0);
+        // grid includes the lag itself when not a multiple of the grid.
+        let (_, d1, _) = lagged_excess(checked, &refs, t0 + 306_000, t0 + 366_000, 7_000, 60_000).unwrap();
+        assert_eq!(d1, 7_000);
     }
 }
