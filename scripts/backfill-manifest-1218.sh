@@ -19,6 +19,22 @@
 # lagged window (continuity_check.rs module doc). Default: strict (no lag) for
 # every asset. MS in 1..600000.
 #
+# --allow-empty-legs A,B,...: pass onchain-backfill --allow-empty-legs for THESE assets
+# only (a configured leg with no usable swap in lookback + range is excluded and listed in
+# the sidecar legs_excluded, e.g. DOLA's dead ethereum uniswap-v4 pool). Default: none (a
+# zero-event leg fails the asset: it may be a wrong pool id or topic).
+#
+# Quote -> USD: onchain-backfill converts each leg at t by the NXR <Q>/USD .idx under
+# --data-root (--bridge-root), the same series every check here uses as the reference
+# (12-18: a bridge folded into the TWAP lagged USDC/USD one minute on every stable).
+# A USDT/USDS bridge is used only if it passes the strict jump check against USDC/USD over
+# the whole grid; otherwise its legs are excluded (sidecar bridges_rejected).
+#
+# Seams: every check runs with --seam-root $DATA: the two steps straddling the range edges
+# (FROM-1 23:59 -> FROM 00:01, TO 23:59 -> TO+1 00:01) are jump-checked against the prod
+# neighbour days, so a level offset at the outer stitch fails like an inner one.
+# Each passing check prints its jumps / lag_excused / seam counts.
+#
 # --commit REQUIRES --ref-map <file> (ticker_id=ref_id or asset=ref_id lines;
 # "-" = explicitly no reference, not allowed in commit mode).
 # Every asset in --commit mode must have a nonzero reference; the script fails
@@ -35,7 +51,7 @@
 #   HYPERSYNC_API_KEY=... scripts/backfill-manifest-1218.sh \
 #     --config /path/config.yml --out-root /staging/bf1218 --data-root /data \
 #     --from 2026-12-01 --to 2026-12-17 --commit [--assets GHO,AUSD,...] \
-#     --ref-map refmap.txt [--force] [--allow-sparse GHO,...] [--ref-lag CBBTC=180000]...
+#     --ref-map refmap.txt [--force] [--allow-sparse GHO,...] [--ref-lag CBBTC=180000]... [--allow-empty-legs DOLA,...]
 #     [--curve-only-ticker <id>]... (repeatable; curve-only
 #     assets CRVUSD/USDTB/USDAT — pass each resolved id; see GAP-MANIFEST
 #     families.pool_legs.assets curve_only flags. Only USDAT shows 60-300s gaps
@@ -69,7 +85,7 @@
 # script.
 set -euo pipefail
 CONFIG=""; OUT=""; DATA=""; FROM=""; TO=""; DRY=1; COMMIT=0; REF_ID=""; REF_MAP=""; CURVE_IDS=(); FORCE=0
-SPARSE=""; declare -A LAG=()
+SPARSE=""; EMPTY=""; declare -A LAG=()
 ASSETS="GHO,AUSD,CBBTC,CRVUSD,USDTB,WEETH,FRXUSD,WSTETH,OUSD,SYRUPUSDC,MUSD,USDAT,DOLA"
 while [[ $# -gt 0 ]]; do case "$1" in
   --config) CONFIG="$2"; shift 2;; --out-root) OUT="$2"; shift 2;; --data-root) DATA="$2"; shift 2;;
@@ -77,7 +93,7 @@ while [[ $# -gt 0 ]]; do case "$1" in
   --ref-ticker-id) REF_ID="$2"; shift 2;; --ref-map) REF_MAP="$2"; shift 2;;
   --curve-only-ticker) CURVE_IDS+=("$2"); shift 2;; --force) FORCE=1; shift;;
   --dry-run) DRY=1; shift;; --commit) COMMIT=1; DRY=0; shift;;
-  --assets) ASSETS="$2"; shift 2;; --allow-sparse) SPARSE="$2"; shift 2;;
+  --assets) ASSETS="$2"; shift 2;; --allow-sparse) SPARSE="$2"; shift 2;; --allow-empty-legs) EMPTY="$2"; shift 2;;
   --ref-lag) [[ "${2:-}" =~ ^([A-Za-z0-9]+)=([1-9][0-9]*)$ ]] && (( BASH_REMATCH[2] <= 600000 )) \
       || { echo "--ref-lag ASSET=MS (1..600000), got '${2:-}'" >&2; exit 2; }
     LAG[${BASH_REMATCH[1]^^}]=${BASH_REMATCH[2]}; shift 2;;
@@ -96,6 +112,9 @@ resolve_id() { # asset -> ticker_id, offline (no network, no staging write)
 sparse_flag() { # asset -> --allow-sparse iff listed in --allow-sparse
   [[ ",${SPARSE^^}," == *",${1^^},"* ]] && echo --allow-sparse || true
 }
+empty_flag() { # asset -> --allow-empty-legs iff listed in --allow-empty-legs
+  [[ ",${EMPTY^^}," == *",${1^^},"* ]] && echo --allow-empty-legs || true
+}
 ref_for_id() { # ticker_id -> ref_id from --ref-map ("-" or missing = empty); asset lines also accepted
   local want="$1" asset="$2" line k v
   [[ -n "$REF_MAP" ]] || return 1
@@ -111,7 +130,7 @@ ref_for_id() { # ticker_id -> ref_id from --ref-map ("-" or missing = empty); as
   return 1
 }
 check_series() { # root id ref_id [allow-days-file]   (uses $A for --ref-lag)
-  local extra=(--ref-ticker-id "$3" --ref-root "$DATA")
+  local extra=(--ref-ticker-id "$3" --ref-root "$DATA" --seam-root "$DATA")
   [[ -n "${LAG[${A^^}]:-}" ]] && extra+=(--jump-ref-lag-ms "${LAG[${A^^}]}")
   for cid in "${CURVE_IDS[@]}"; do extra+=(--curve-only-ticker "$cid"); done
   [[ -n "${4:-}" ]] && extra+=(--allow-days "$4")
@@ -128,6 +147,9 @@ assert int(r.get("ref_missing",0) or 0)==0, f"{label} {asset}: ref_missing={r.ge
 assert not r.get("ref_missing_shards"), f"{label} {asset}: ref_missing_shards={r.get('ref_missing_shards')}"
 assert int(j.get("jumps_over_k",0) or 0)==0, f"{label} {asset}: jumps_over_k={j.get('jumps_over_k')}"
 assert r.get("ok") is True, f"{label} {asset}: ok != true: {json.dumps(r)[:800]}"
+seams=j.get("seams")
+assert isinstance(seams,list) and len(seams)==2 and all(s.get("ok") is True for s in seams), f"{label} {asset}: seams not both checked ok: {seams}"
+print(f"   {label} {asset}: ok jumps=0 lag_excused={j.get('lag_excused', 0)} seams=2 ok")
 PY
 }
 restore_hint() { # snap-dir prod-dir created-list ticker-id
@@ -169,7 +191,7 @@ IFS=',' read -ra LIST <<< "$ASSETS"
 for A in "${LIST[@]}"; do
   echo "== $A $FROM..$TO dry=$DRY commit=$COMMIT"
   if (( DRY )); then
-    onchain-backfill --config "$CONFIG" --asset "$A" --from "$FROM" --to "$TO" --out-root "$OUT" --dry-run $(sparse_flag "$A")
+    onchain-backfill --config "$CONFIG" --asset "$A" --from "$FROM" --to "$TO" --out-root "$OUT" --bridge-root "${DATA:-/data}" --dry-run $(sparse_flag "$A") $(empty_flag "$A")
     continue
   fi
   ID=$(resolve_id "$A")
@@ -179,8 +201,8 @@ for A in "${LIST[@]}"; do
   # continuity-check only special-cases ref_root==data_root && ref_id==id; here the
   # ref root is always $DATA, so REF==ID makes the jump check a self-comparison.
   [[ "$REF" != "$ID" ]] || { echo "--commit: ref id $REF equals ticker id $ID for $A (self-comparison); fix $REF_MAP" >&2; exit 1; }
-  echo "   ticker_id=$ID ref_ticker_id=$REF ref_lag_ms=${LAG[${A^^}]:-0} allow_sparse=$([[ -n "$(sparse_flag "$A")" ]] && echo 1 || echo 0)"
-  onchain-backfill --config "$CONFIG" --asset "$A" --from "$FROM" --to "$TO" --out-root "$OUT" $( (( FORCE )) && echo --force ) $(sparse_flag "$A")
+  echo "   ticker_id=$ID ref_ticker_id=$REF ref_lag_ms=${LAG[${A^^}]:-0} allow_sparse=$([[ -n "$(sparse_flag "$A")" ]] && echo 1 || echo 0) allow_empty_legs=$([[ -n "$(empty_flag "$A")" ]] && echo 1 || echo 0)"
+  onchain-backfill --config "$CONFIG" --asset "$A" --from "$FROM" --to "$TO" --out-root "$OUT" --bridge-root "$DATA" $( (( FORCE )) && echo --force ) $(sparse_flag "$A") $(empty_flag "$A")
   # Staged-day set from the sidecar: days with no staged rows are tolerated only there.
   ALLOW="$OUT/.allow-days-${A}.txt"
   python3 - "$OUT/onchain-backfill.${A}.json" "$ALLOW" << 'PY'

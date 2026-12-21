@@ -10,8 +10,10 @@
 #     merge was interrupted (SIGINT) before the post-merge bookkeeping;
 #   * a failed preview check aborts before the snapshot and the prod merge;
 #   * commit mode resolves the id with --print-ticker-id (never a 2nd dry-run);
-#   * --allow-sparse / --ref-lag reach only the listed assets (default strict),
-#     bad --ref-lag values are refused.
+#   * --allow-sparse / --ref-lag / --allow-empty-legs reach only the listed assets
+#     (default strict), bad --ref-lag values are refused;
+#   * onchain-backfill converts quotes by the --data-root NXR series (--bridge-root);
+#   * every check passes --seam-root $DATA and the script refuses a check without two ok seams.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 SCRIPT="$HERE/backfill-manifest-1218.sh"
@@ -36,7 +38,8 @@ while [[ $# -gt 0 ]]; do case "$1" in --data-root) root="$2"; shift 2;; *) shift
 if [[ "$root" == "${STUB_FAIL_ROOT:-/nonexistent}" || ( -n "${STUB_FAIL_PREVIEW:-}" && "$root" == *.merge-preview* ) ]]; then
   echo '[{"ok": false, "jump": {"jumps_over_k": 0}, "ref_missing": 0}]'; exit 1
 fi
-echo '[{"ok": true, "jump": {"jumps_over_k": 0}, "ref_missing": 0}]'
+if [[ -n "${STUB_NO_SEAMS:-}" ]]; then echo '[{"ok": true, "jump": {"jumps_over_k": 0}, "ref_missing": 0}]'; exit 0; fi
+echo '[{"ok": true, "jump": {"jumps_over_k": 0, "seams": [{"edge": "lead", "ok": true}, {"edge": "trail", "ok": true}]}, "ref_missing": 0}]'
 STUB
 # merge stub: preview writes the post-merge days (2026-08-10, 2026-08-11)
 # under --preview-root; --commit rewrites the existing 2026-08-10 shard,
@@ -130,32 +133,37 @@ grep -q -- "--print-ticker-id" "$STUB_ARGS" || fail "id not resolved via --print
 ! grep -q -- "--dry-run" "$STUB_ARGS" || fail "commit mode ran a dry-run pass: $(grep -- --dry-run "$STUB_ARGS")"
 ! grep -q -- "--jump-ref-lag-ms" "$STUB_ARGS" || fail "lag passed by default"
 ! grep -q -- "--allow-sparse" "$STUB_ARGS" || fail "allow-sparse passed by default"
+! grep -q -- "--allow-empty-legs" "$STUB_ARGS" || fail "allow-empty-legs passed by default"
+[[ $(grep "^continuity-check" "$STUB_ARGS" | grep -c -- "--seam-root $DATA") == 3 ]] || fail "a check lacks --seam-root $DATA: $(cat "$STUB_ARGS")"
+grep "^onchain-backfill" "$STUB_ARGS" | grep -v -- "--print-ticker-id" | grep -q -- "--bridge-root $DATA" || fail "bridge not the --data-root series: $(cat "$STUB_ARGS")"
+has "ok jumps=0 lag_excused=0 seams=2 ok"
 [[ $(grep -c "^continuity-check" "$STUB_ARGS") == 3 ]] || fail "expected 3 continuity checks"
 
 # 7. --ref-lag cbbtc=180000 + --allow-sparse GHO: each reaches its asset only,
 # the lag in all three CBBTC checks (staging, preview, prod).
 OUT="$T/out7"; DATA="$T/data7"; mkdir -p "$DATA"; export STUB_ARGS="$T/args7.txt"; : > "$STUB_ARGS"
-ASSETS_UNDER_TEST=GHO,CBBTC run "$OUT" "$DATA" --ref-lag cbbtc=180000 --allow-sparse GHO \
+ASSETS_UNDER_TEST=GHO,CBBTC run "$OUT" "$DATA" --ref-lag cbbtc=180000 --allow-sparse GHO --allow-empty-legs gho \
   || { cat "$T/out.txt" >&2; fail "lag/sparse commit must pass"; }
 python3 - "$STUB_ARGS" << 'CHK' || fail "per-asset flag routing: $(cat "$STUB_ARGS")"
 import sys
 cur = None
-seen = {a: {"cc": 0, "lag": 0, "sparse": 0} for a in ("GHO", "CBBTC")}
+seen = {a: {"cc": 0, "lag": 0, "sparse": 0, "empty": 0} for a in ("GHO", "CBBTC")}
 for c in (l.split() for l in open(sys.argv[1])):
     if c[0] == "onchain-backfill":
         cur = c[c.index("--asset") + 1]
         if "--allow-sparse" in c:
             seen[cur]["sparse"] += 1
+        seen[cur]["empty"] += "--allow-empty-legs" in c
     else:
         seen[cur]["cc"] += 1
         if "--jump-ref-lag-ms" in c:
             assert c[c.index("--jump-ref-lag-ms") + 1] == "180000", c
             seen[cur]["lag"] += 1
-assert seen["GHO"] == {"cc": 3, "lag": 0, "sparse": 1}, seen
-assert seen["CBBTC"] == {"cc": 3, "lag": 3, "sparse": 0}, seen
+assert seen["GHO"] == {"cc": 3, "lag": 0, "sparse": 1, "empty": 1}, seen
+assert seen["CBBTC"] == {"cc": 3, "lag": 3, "sparse": 0, "empty": 0}, seen
 CHK
-has "ref_lag_ms=180000 allow_sparse=0"
-has "ref_lag_ms=0 allow_sparse=1"
+has "ref_lag_ms=180000 allow_sparse=0 allow_empty_legs=0"
+has "ref_lag_ms=0 allow_sparse=1 allow_empty_legs=1"
 
 # 8. Dry mode passes --allow-sparse only to the listed asset.
 export STUB_ARGS="$T/args8.txt"; : > "$STUB_ARGS"
@@ -170,5 +178,13 @@ for bad in CBBTC=0 CBBTC=600001 CBBTC= =100 CBBTC=1e5 CBBTC; do
   [[ $rc == 2 ]] || fail "--ref-lag $bad: rc=$rc"
   has "--ref-lag ASSET=MS"
 done
+
+# 10. A check JSON without two ok seams (old binary, seam skipped) fails the staging check.
+OUT="$T/out10"; DATA="$T/data10"; mkdir -p "$DATA"; export STUB_ARGS="$T/args10.txt"; : > "$STUB_ARGS"
+rc=0; STUB_NO_SEAMS=1 STUB_LOG="$T/merge10.log" run "$OUT" "$DATA" || rc=$?
+[[ $rc != 0 ]] || fail "a check without seams must fail"
+has "staging check FAILED"
+[[ ! -e "$T/merge10.log" ]] || fail "seamless check reached the prod merge"
+[[ ! -d "$OUT/.prod-snapshot" ]] || fail "seamless check reached the snapshot"
 unset STUB_ARGS
-echo "backfill-manifest-1218.test.sh: 9 scenarios ok"
+echo "backfill-manifest-1218.test.sh: 10 scenarios ok"
