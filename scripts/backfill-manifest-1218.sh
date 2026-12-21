@@ -4,8 +4,20 @@
 # NEVER writes prod directly: merge-idx-gapfill --commit is the only prod write and it
 # refuses days >= today. Run --dry-run first per asset to see rows/day.
 #
-# Ticker IDs are RESOLVED from the onchain-backfill dry-run JSON ("ticker_id"), never
-# placeholder 0. The range bounds (--from/--to) are required in commit mode.
+# Ticker IDs are RESOLVED offline via `onchain-backfill --print-ticker-id` (JSON
+# "ticker_id"; no network, no second full dry-run pass), never placeholder 0. The
+# range bounds (--from/--to) are required in commit mode.
+#
+# --allow-sparse A,B,...: pass onchain-backfill --allow-sparse for THESE assets only
+# (a leg dropped by the hold cap > 25% of the range is accepted; the dropped % stays
+# in the sidecar leg_dropped_by_hold_cap_pct). Default: none (fail closed).
+#
+# --ref-lag ASSET=MS (repeatable): continuity-check --jump-ref-lag-ms MS for that
+# asset in all three checks (staging, preview, prod). ONLY for wrapped/on-chain
+# assets checked against a CEX reference (CBBTC vs BTC/USD): the pool lags sharp
+# 1-min CEX moves; a step is excused only if it matches the reference over a
+# lagged window (continuity_check.rs module doc). Default: strict (no lag) for
+# every asset. MS in 1..600000.
 #
 # --commit REQUIRES --ref-map <file> (ticker_id=ref_id or asset=ref_id lines;
 # "-" = explicitly no reference, not allowed in commit mode).
@@ -23,7 +35,8 @@
 #   HYPERSYNC_API_KEY=... scripts/backfill-manifest-1218.sh \
 #     --config /path/config.yml --out-root /staging/bf1218 --data-root /data \
 #     --from 2026-12-01 --to 2026-12-17 --commit [--assets GHO,AUSD,...] \
-#     --ref-map refmap.txt [--force] [--curve-only-ticker <id>]... (repeatable; curve-only
+#     --ref-map refmap.txt [--force] [--allow-sparse GHO,...] [--ref-lag CBBTC=180000]...
+#     [--curve-only-ticker <id>]... (repeatable; curve-only
 #     assets CRVUSD/USDTB/USDAT — pass each resolved id; see GAP-MANIFEST
 #     families.pool_legs.assets curve_only flags. Only USDAT shows 60-300s gaps
 #     in the audit, but all three get the 300s allowance when listed.)
@@ -56,6 +69,7 @@
 # script.
 set -euo pipefail
 CONFIG=""; OUT=""; DATA=""; FROM=""; TO=""; DRY=1; COMMIT=0; REF_ID=""; REF_MAP=""; CURVE_IDS=(); FORCE=0
+SPARSE=""; declare -A LAG=()
 ASSETS="GHO,AUSD,CBBTC,CRVUSD,USDTB,WEETH,FRXUSD,WSTETH,OUSD,SYRUPUSDC,MUSD,USDAT,DOLA"
 while [[ $# -gt 0 ]]; do case "$1" in
   --config) CONFIG="$2"; shift 2;; --out-root) OUT="$2"; shift 2;; --data-root) DATA="$2"; shift 2;;
@@ -63,7 +77,11 @@ while [[ $# -gt 0 ]]; do case "$1" in
   --ref-ticker-id) REF_ID="$2"; shift 2;; --ref-map) REF_MAP="$2"; shift 2;;
   --curve-only-ticker) CURVE_IDS+=("$2"); shift 2;; --force) FORCE=1; shift;;
   --dry-run) DRY=1; shift;; --commit) COMMIT=1; DRY=0; shift;;
-  --assets) ASSETS="$2"; shift 2;; *) echo "unknown arg $1" >&2; exit 2;; esac; done
+  --assets) ASSETS="$2"; shift 2;; --allow-sparse) SPARSE="$2"; shift 2;;
+  --ref-lag) [[ "${2:-}" =~ ^([A-Za-z0-9]+)=([1-9][0-9]*)$ ]] && (( BASH_REMATCH[2] <= 600000 )) \
+      || { echo "--ref-lag ASSET=MS (1..600000), got '${2:-}'" >&2; exit 2; }
+    LAG[${BASH_REMATCH[1]^^}]=${BASH_REMATCH[2]}; shift 2;;
+  *) echo "unknown arg $1" >&2; exit 2;; esac; done
 [[ -n "$CONFIG" && -n "$OUT" ]] || { echo "--config and --out-root required" >&2; exit 2; }
 if (( COMMIT )); then
   [[ -n "$DATA" && -n "$FROM" && -n "$TO" ]] || { echo "--data-root, --from and --to required with --commit" >&2; exit 2; }
@@ -71,9 +89,12 @@ if (( COMMIT )); then
   [[ -z "$REF_ID" ]] || { echo "--ref-ticker-id rejected with --commit: use --ref-map (one ref does not fit all families)" >&2; exit 2; }
 fi
 FROM="${FROM:-2026-12-01}"; TO="${TO:-2026-12-17}"
-resolve_id() { # asset -> ticker_id via dry-run JSON (no network staging write)
-  onchain-backfill --config "$CONFIG" --asset "$1" --from "$FROM" --to "$TO" --out-root "$OUT" --dry-run \
+resolve_id() { # asset -> ticker_id, offline (no network, no staging write)
+  onchain-backfill --config "$CONFIG" --asset "$1" --from "$FROM" --to "$TO" --out-root "$OUT" --print-ticker-id \
     | python3 -c "import sys,json; d=json.load(sys.stdin); tid=d.get('ticker_id'); assert tid and int(tid)!=0, d; print(int(tid))"
+}
+sparse_flag() { # asset -> --allow-sparse iff listed in --allow-sparse
+  [[ ",${SPARSE^^}," == *",${1^^},"* ]] && echo --allow-sparse || true
 }
 ref_for_id() { # ticker_id -> ref_id from --ref-map ("-" or missing = empty); asset lines also accepted
   local want="$1" asset="$2" line k v
@@ -89,8 +110,9 @@ ref_for_id() { # ticker_id -> ref_id from --ref-map ("-" or missing = empty); as
   done < "$REF_MAP"
   return 1
 }
-check_series() { # root id ref_id [allow-days-file]
+check_series() { # root id ref_id [allow-days-file]   (uses $A for --ref-lag)
   local extra=(--ref-ticker-id "$3" --ref-root "$DATA")
+  [[ -n "${LAG[${A^^}]:-}" ]] && extra+=(--jump-ref-lag-ms "${LAG[${A^^}]}")
   for cid in "${CURVE_IDS[@]}"; do extra+=(--curve-only-ticker "$cid"); done
   [[ -n "${4:-}" ]] && extra+=(--allow-days "$4")
   continuity-check --data-root "$1" --ticker-id "$2" --from "$FROM" --to "$TO" "${extra[@]}" --json
@@ -147,7 +169,7 @@ IFS=',' read -ra LIST <<< "$ASSETS"
 for A in "${LIST[@]}"; do
   echo "== $A $FROM..$TO dry=$DRY commit=$COMMIT"
   if (( DRY )); then
-    onchain-backfill --config "$CONFIG" --asset "$A" --from "$FROM" --to "$TO" --out-root "$OUT" --dry-run
+    onchain-backfill --config "$CONFIG" --asset "$A" --from "$FROM" --to "$TO" --out-root "$OUT" --dry-run $(sparse_flag "$A")
     continue
   fi
   ID=$(resolve_id "$A")
@@ -157,8 +179,8 @@ for A in "${LIST[@]}"; do
   # continuity-check only special-cases ref_root==data_root && ref_id==id; here the
   # ref root is always $DATA, so REF==ID makes the jump check a self-comparison.
   [[ "$REF" != "$ID" ]] || { echo "--commit: ref id $REF equals ticker id $ID for $A (self-comparison); fix $REF_MAP" >&2; exit 1; }
-  echo "   ticker_id=$ID ref_ticker_id=$REF"
-  onchain-backfill --config "$CONFIG" --asset "$A" --from "$FROM" --to "$TO" --out-root "$OUT" $( (( FORCE )) && echo --force )
+  echo "   ticker_id=$ID ref_ticker_id=$REF ref_lag_ms=${LAG[${A^^}]:-0} allow_sparse=$([[ -n "$(sparse_flag "$A")" ]] && echo 1 || echo 0)"
+  onchain-backfill --config "$CONFIG" --asset "$A" --from "$FROM" --to "$TO" --out-root "$OUT" $( (( FORCE )) && echo --force ) $(sparse_flag "$A")
   # Staged-day set from the sidecar: days with no staged rows are tolerated only there.
   ALLOW="$OUT/.allow-days-${A}.txt"
   python3 - "$OUT/onchain-backfill.${A}.json" "$ALLOW" << 'PY'

@@ -125,6 +125,10 @@ struct Args {
     /// Count rows to be written per day and write nothing (no shards, sidecar or manifest).
     #[arg(long)]
     dry_run: bool,
+    /// Print `{"asset","ticker","ticker_id"}` and exit: no network, no staging write
+    /// (backfill-manifest-1218.sh resolves the id without a second full dry-run pass).
+    #[arg(long)]
+    print_ticker_id: bool,
     /// Restrict to pools quoted in one of these bases (e.g. USDC,ETH). Default: all configured quotes.
     #[arg(long, value_delimiter = ',')]
     quote_base: Vec<String>,
@@ -1168,8 +1172,23 @@ fn chain_id(chain: &str) -> Result<u64> {
         .ok_or_else(|| anyhow!("no HyperSync chain id for {chain}"))
 }
 
+/// Library tracing goes to STDERR: stdout carries only the dry-run /
+/// --print-ticker-id JSON that scripts parse (12-21: nxr_sdk::logging writes to
+/// stdout, and an egress ERROR line ahead of the JSON broke resolve_id).
+/// Same filter (`RUST_LOG`, else info) and `NXR_LOG_FORMAT=json|compact` as nxr_sdk.
+fn init_logging_stderr() {
+    use tracing_subscriber::{fmt, EnvFilter};
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let b = fmt().with_env_filter(filter).with_target(true).with_file(false).with_writer(std::io::stderr);
+    if std::env::var("NXR_LOG_FORMAT").as_deref() == Ok("json") {
+        b.json().flatten_event(true).init();
+    } else {
+        b.compact().init();
+    }
+}
+
 fn main() -> Result<()> {
-    nxr_sdk::logging::init("info");
+    init_logging_stderr();
     let a = Args::parse();
     let today = Utc::now().date_naive();
     validate_range(a.from, a.to, today)?;
@@ -1178,6 +1197,13 @@ fn main() -> Result<()> {
         bail!("--asset must be one of {ASSETS:?}");
     }
     let sec = load_section(&a.config)?;
+    if a.print_ticker_id {
+        let ticker = format!("{asset}/USD");
+        let ticker_id = resolve_ticker_id(&ticker);
+        tracing::info!(%asset, ticker_id, "print-ticker-id");
+        println!("{}", json!({"asset": asset, "ticker": ticker, "ticker_id": ticker_id}));
+        return Ok(());
+    }
     let skipped_via: Vec<String> = sec.pools.iter()
         .filter(|p| p.asset.eq_ignore_ascii_case(&asset) && p.via.is_some())
         .map(|p| format!("{}:{}:{}", p.chain, p.dex, p.locator().unwrap_or(""))).collect();

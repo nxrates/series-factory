@@ -8,7 +8,10 @@
 #     the merge fails mid-write;
 #   * a re-run never snapshots a file an earlier merge created, also when that
 #     merge was interrupted (SIGINT) before the post-merge bookkeeping;
-#   * a failed preview check aborts before the snapshot and the prod merge.
+#   * a failed preview check aborts before the snapshot and the prod merge;
+#   * commit mode resolves the id with --print-ticker-id (never a 2nd dry-run);
+#   * --allow-sparse / --ref-lag reach only the listed assets (default strict),
+#     bad --ref-lag values are refused.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 SCRIPT="$HERE/backfill-manifest-1218.sh"
@@ -18,12 +21,16 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 mkdir -p "$T/bin"
 cat > "$T/bin/onchain-backfill" << 'STUB'
 #!/usr/bin/env bash
-out=""; asset=""; dry=0
-while [[ $# -gt 0 ]]; do case "$1" in --out-root) out="$2"; shift 2;; --asset) asset="$2"; shift 2;; --dry-run) dry=1; shift;; *) shift;; esac; done
-if (( dry )); then echo '{"ticker_id": 7}'; else mkdir -p "$out"; echo '{"skipped_days": []}' > "$out/onchain-backfill.$asset.json"; fi
+echo "onchain-backfill $*" >> "${STUB_ARGS:-/dev/null}"
+out=""; asset=""; dry=0; pid=0
+while [[ $# -gt 0 ]]; do case "$1" in --out-root) out="$2"; shift 2;; --asset) asset="$2"; shift 2;; --dry-run) dry=1; shift;; --print-ticker-id) pid=1; shift;; *) shift;; esac; done
+if (( pid )); then echo '{"asset": "X", "ticker": "X/USD", "ticker_id": 7}'
+elif (( dry )); then echo '{"ticker_id": 7, "dry_run": true}'
+else mkdir -p "$out"; echo '{"skipped_days": []}' > "$out/onchain-backfill.$asset.json"; fi
 STUB
 cat > "$T/bin/continuity-check" << 'STUB'
 #!/usr/bin/env bash
+echo "continuity-check $*" >> "${STUB_ARGS:-/dev/null}"
 root=""
 while [[ $# -gt 0 ]]; do case "$1" in --data-root) root="$2"; shift 2;; *) shift;; esac; done
 if [[ "$root" == "${STUB_FAIL_ROOT:-/nonexistent}" || ( -n "${STUB_FAIL_PREVIEW:-}" && "$root" == *.merge-preview* ) ]]; then
@@ -50,11 +57,11 @@ if [[ -n "${STUB_KILL:-}" ]]; then kill -INT "$PPID"; kill -INT $$; fi
 STUB
 chmod +x "$T/bin/"*
 export PATH="$T/bin:$PATH" STUB_LOG="$T/merge.log"
-echo "GHO=9" > "$T/refmap.txt"
-run() { # out-root data-root -> combined output in $T/out.txt, returns script rc
-  local rc=0
-  bash "$SCRIPT" --config /dev/null --out-root "$1" --data-root "$2" --from 2026-08-10 --to 2026-08-11 \
-    --commit --assets GHO --ref-map "$T/refmap.txt" > "$T/out.txt" 2>&1 || rc=$?
+printf 'GHO=9\nCBBTC=9\n' > "$T/refmap.txt"
+run() { # out-root data-root [extra args] -> combined output in $T/out.txt, returns script rc
+  local rc=0 o="$1" d="$2"; shift 2
+  bash "$SCRIPT" --config /dev/null --out-root "$o" --data-root "$d" --from 2026-08-10 --to 2026-08-11 \
+    --commit --assets "${ASSETS_UNDER_TEST:-GHO}" --ref-map "$T/refmap.txt" "$@" > "$T/out.txt" 2>&1 || rc=$?
   return $rc
 }
 has() { grep -qF -- "$1" "$T/out.txt" || { cat "$T/out.txt" >&2; fail "missing: $1"; }; }
@@ -114,4 +121,54 @@ hasnt "cp -p $OUT/.prod-snapshot/7/2026-08-11.idx"
 [[ ! -e "$OUT/.prod-snapshot/7/2026-08-11.idx" ]] || fail "interrupted merge output was snapshotted"
 [[ ! -e "$OUT/.prod-snapshot/7/manifest.json" ]] || fail "interrupted merge manifest was snapshotted"
 [[ "$(cat "$OUT/.prod-snapshot/7/2026-08-10.idx")" == orig ]] || fail "snapshot is not the pre-merge bytes"
-echo "backfill-manifest-1218.test.sh: 5 scenarios ok"
+
+# 6. Commit mode: id via --print-ticker-id, never a dry-run pass; defaults are
+# strict (no --jump-ref-lag-ms, no --allow-sparse).
+OUT="$T/out6"; DATA="$T/data6"; mkdir -p "$DATA"; export STUB_ARGS="$T/args6.txt"; : > "$STUB_ARGS"
+run "$OUT" "$DATA" || { cat "$T/out.txt" >&2; fail "plain commit must pass"; }
+grep -q -- "--print-ticker-id" "$STUB_ARGS" || fail "id not resolved via --print-ticker-id"
+! grep -q -- "--dry-run" "$STUB_ARGS" || fail "commit mode ran a dry-run pass: $(grep -- --dry-run "$STUB_ARGS")"
+! grep -q -- "--jump-ref-lag-ms" "$STUB_ARGS" || fail "lag passed by default"
+! grep -q -- "--allow-sparse" "$STUB_ARGS" || fail "allow-sparse passed by default"
+[[ $(grep -c "^continuity-check" "$STUB_ARGS") == 3 ]] || fail "expected 3 continuity checks"
+
+# 7. --ref-lag cbbtc=180000 + --allow-sparse GHO: each reaches its asset only,
+# the lag in all three CBBTC checks (staging, preview, prod).
+OUT="$T/out7"; DATA="$T/data7"; mkdir -p "$DATA"; export STUB_ARGS="$T/args7.txt"; : > "$STUB_ARGS"
+ASSETS_UNDER_TEST=GHO,CBBTC run "$OUT" "$DATA" --ref-lag cbbtc=180000 --allow-sparse GHO \
+  || { cat "$T/out.txt" >&2; fail "lag/sparse commit must pass"; }
+python3 - "$STUB_ARGS" << 'CHK' || fail "per-asset flag routing: $(cat "$STUB_ARGS")"
+import sys
+cur = None
+seen = {a: {"cc": 0, "lag": 0, "sparse": 0} for a in ("GHO", "CBBTC")}
+for c in (l.split() for l in open(sys.argv[1])):
+    if c[0] == "onchain-backfill":
+        cur = c[c.index("--asset") + 1]
+        if "--allow-sparse" in c:
+            seen[cur]["sparse"] += 1
+    else:
+        seen[cur]["cc"] += 1
+        if "--jump-ref-lag-ms" in c:
+            assert c[c.index("--jump-ref-lag-ms") + 1] == "180000", c
+            seen[cur]["lag"] += 1
+assert seen["GHO"] == {"cc": 3, "lag": 0, "sparse": 1}, seen
+assert seen["CBBTC"] == {"cc": 3, "lag": 3, "sparse": 0}, seen
+CHK
+has "ref_lag_ms=180000 allow_sparse=0"
+has "ref_lag_ms=0 allow_sparse=1"
+
+# 8. Dry mode passes --allow-sparse only to the listed asset.
+export STUB_ARGS="$T/args8.txt"; : > "$STUB_ARGS"
+bash "$SCRIPT" --config /dev/null --out-root "$T/out8" --assets GHO,CBBTC --allow-sparse gho > /dev/null 2>&1 || fail "dry run must pass"
+[[ "$(grep -c -- '--dry-run' "$STUB_ARGS")" == 2 ]] || fail "dry: $(cat "$STUB_ARGS")"
+grep -- "--asset GHO" "$STUB_ARGS" | grep -q -- "--allow-sparse" || fail "dry GHO lacks --allow-sparse"
+! grep -- "--asset CBBTC" "$STUB_ARGS" | grep -q -- "--allow-sparse" || fail "dry CBBTC got --allow-sparse"
+
+# 9. Bad --ref-lag values are refused before any work.
+for bad in CBBTC=0 CBBTC=600001 CBBTC= =100 CBBTC=1e5 CBBTC; do
+  rc=0; bash "$SCRIPT" --config /dev/null --out-root "$T/out9" --ref-lag "$bad" > "$T/out.txt" 2>&1 || rc=$?
+  [[ $rc == 2 ]] || fail "--ref-lag $bad: rc=$rc"
+  has "--ref-lag ASSET=MS"
+done
+unset STUB_ARGS
+echo "backfill-manifest-1218.test.sh: 9 scenarios ok"
