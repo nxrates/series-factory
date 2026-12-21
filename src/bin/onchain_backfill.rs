@@ -62,8 +62,14 @@ use std::path::{Path, PathBuf};
 const Q96: f64 = 79228162514264337593543950336.0;
 const DEC: u8 = 6;
 const LOOKBACK_MS: u64 = 7 * 86_400_000;
-/// Owner cap on total HyperSync requests per second.
-const HS_RPS: u32 = 5;
+/// Owner cap on total HyperSync requests per second (`--hs-rps` must stay at or under it).
+const HS_RPS_MAX: f64 = 5.0;
+/// Wait on a 429 that carries no usable reset header (HyperSync windows are 60 s).
+const HS_RESET_FALLBACK_S: u64 = 60;
+/// Longest single wait honoured from a reset header.
+const HS_RESET_CAP_S: u64 = 300;
+/// Random extra wait after a reset so a fleet does not stampede the new window.
+const HS_JITTER_MS: u64 = 3_000;
 const HEARTBEAT_MS: u64 = 5_000;
 const MIN_CURVE_RAW: u128 = 1_000_000;
 const MAX_QUOTE_GAP_MS: u64 = 300_000;
@@ -123,6 +129,15 @@ struct Args {
     /// Drop a leg from the composite once its last swap is older than this.
     #[arg(long, default_value_t = 6)]
     hold_cap_hours: u64,
+    /// HyperSync requests per second, one token bucket shared by every call (0 < rps <= 5).
+    #[arg(long, default_value_t = 0.8)]
+    hs_rps: f64,
+    /// Total time one HyperSync call may spend retrying (429 / 5xx / transport) before failing.
+    #[arg(long, default_value_t = 900)]
+    hs_max_retry_secs: u64,
+    /// Name of the env var holding the HyperSync key (name only; the value is never logged).
+    #[arg(long, default_value = "HYPERSYNC_API_KEY")]
+    hs_key_env: String,
 }
 
 // ---------- pure helpers ----------
@@ -704,21 +719,25 @@ fn write_days(
 
 // ---------- network ----------
 
-/// Process-wide HyperSync pacing: calls start at least `gap` apart (5 req/s, burst 1).
-struct Limiter {
+/// Process-wide HyperSync token bucket (burst 1): every call takes one token, tokens
+/// refill at `rate` per second, so starts are at least `1/rate` apart across all callers.
+struct Bucket {
     gap: std::time::Duration,
     next: std::sync::Mutex<std::time::Instant>,
 }
 
-impl Limiter {
-    fn new(per_sec: u32) -> Self {
-        Self {
-            gap: std::time::Duration::from_millis(1000 / per_sec as u64),
-            next: std::sync::Mutex::new(std::time::Instant::now()),
+impl Bucket {
+    fn new(rate: f64) -> Result<Self> {
+        if !(rate.is_finite() && rate > 0.0 && rate <= HS_RPS_MAX) {
+            bail!("--hs-rps must be in (0, {HS_RPS_MAX}], got {rate}");
         }
+        Ok(Self {
+            gap: std::time::Duration::from_secs_f64(1.0 / rate),
+            next: std::sync::Mutex::new(std::time::Instant::now()),
+        })
     }
 
-    /// Reserve the next start slot at or after `now`; returns how long to wait.
+    /// Take the next token at or after `now`; returns how long to wait for it.
     fn reserve(&self, now: std::time::Instant) -> std::time::Duration {
         let mut n = self.next.lock().unwrap();
         let at = (*n).max(now);
@@ -730,10 +749,10 @@ impl Limiter {
         std::thread::sleep(self.reserve(std::time::Instant::now()));
     }
 
-    /// Push every later call back (429 / Retry-After).
-    fn back_off(&self, d: std::time::Duration) {
+    /// Hold every later token until `now + d` (429 reset / Retry-After / server back-off).
+    fn back_off(&self, now: std::time::Instant, d: std::time::Duration) {
         let mut n = self.next.lock().unwrap();
-        *n = (*n).max(std::time::Instant::now() + d);
+        *n = (*n).max(now + d);
     }
 }
 
@@ -742,16 +761,58 @@ fn retryable(code: u16) -> bool {
     matches!(code, 408 | 429) || code >= 500
 }
 
+/// Seconds until the rate window resets, from `retry-after` / `x-ratelimit-reset` /
+/// `ratelimit-reset`. A value is a delta in seconds unless it reads as a Unix epoch
+/// (>= 1e9 s, or >= 1e12 ms), which is turned into a delta from `now_unix_ms`.
+/// Past resets give 0; unparseable or absent headers give None; capped at HS_RESET_CAP_S.
+fn reset_wait(header: impl Fn(&str) -> Option<String>, now_unix_ms: u64) -> Option<std::time::Duration> {
+    ["retry-after", "x-ratelimit-reset", "ratelimit-reset"].iter().find_map(|h| {
+        let v = header(h)?.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)?;
+        let ms = if v >= 1e12 {
+            (v as u64).saturating_sub(now_unix_ms)
+        } else if v >= 1e9 {
+            ((v * 1000.0) as u64).saturating_sub(now_unix_ms)
+        } else {
+            (v * 1000.0).ceil() as u64
+        };
+        Some(std::time::Duration::from_millis(ms.min(HS_RESET_CAP_S * 1000)))
+    })
+}
+
+/// Wait before retry `attempt` (1-based) after a failure: a 429 waits for the window reset
+/// (header, else HS_RESET_FALLBACK_S) + jitter; 5xx / 408 / transport back off 2, 4, 8 .. 60 s.
+/// None once `elapsed + wait` would pass `budget` (fail closed).
+fn retry_wait(
+    rate_limited: bool,
+    reset: Option<std::time::Duration>,
+    attempt: u32,
+    jitter: std::time::Duration,
+    elapsed: std::time::Duration,
+    budget: std::time::Duration,
+) -> Option<std::time::Duration> {
+    let base = if rate_limited {
+        reset.unwrap_or(std::time::Duration::from_secs(HS_RESET_FALLBACK_S))
+    } else {
+        reset.unwrap_or(std::time::Duration::from_secs((2u64 << attempt.clamp(1, 6) - 1).min(60)))
+    };
+    let d = base + jitter;
+    (elapsed + d <= budget).then_some(d)
+}
+
 struct Hs {
     key: String,
     agent: ureq::Agent,
-    lim: Limiter,
+    lim: Bucket,
+    budget: std::time::Duration,
 }
 
 impl Hs {
-    fn new() -> Result<Self> {
-        let key =
-            std::env::var("HYPERSYNC_API_KEY").map_err(|_| anyhow!("HYPERSYNC_API_KEY unset"))?;
+    fn new(key_env: &str, rps: f64, budget_secs: u64) -> Result<Self> {
+        let lim = Bucket::new(rps)?;
+        let key = std::env::var(key_env)
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+            .ok_or_else(|| anyhow!("{key_env} unset or empty"))?;
         let agent = ureq::AgentBuilder::new()
             .redirects(0)
             .timeout(std::time::Duration::from_secs(60))
@@ -759,38 +820,57 @@ impl Hs {
         Ok(Self {
             key,
             agent,
-            lim: Limiter::new(HS_RPS),
+            lim,
+            budget: std::time::Duration::from_secs(budget_secs),
         })
     }
 
-    /// One paced request with retry: 429/5xx/transport back off (Retry-After honoured), other 4xx fail.
+    /// One paced request with retry until the retry budget is spent: 429 waits for the
+    /// window reset (headers, else 60 s) + jitter and holds the shared bucket; 5xx/408/transport
+    /// back off; other 4xx fail at once. Every wait is logged (never the key or body).
     fn call(
         &self,
         what: &str,
         mut f: impl FnMut() -> Result<ureq::Response, ureq::Error>,
     ) -> Result<Value> {
-        let mut last = String::new();
-        for n in 0..4 {
-            if n > 0 {
-                self.lim.back_off(std::time::Duration::from_secs(2 * n));
-            }
+        use rand::Rng;
+        let t0 = std::time::Instant::now();
+        let mut attempt = 0u32;
+        loop {
             self.lim.wait();
-            match f() {
+            let (rate_limited, reset, last) = match f() {
                 Ok(r) => return Ok(serde_json::from_str(&r.into_string()?)?),
                 Err(ureq::Error::Status(c, r)) => {
-                    if let Some(s) = r.header("retry-after").and_then(|v| v.parse::<u64>().ok()) {
-                        self.lim
-                            .back_off(std::time::Duration::from_secs(s.min(120)));
-                    }
                     if !retryable(c) {
                         bail!("hypersync {what}: http {c}");
                     }
-                    last = format!("http {c}");
+                    let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                    (c == 429, reset_wait(|h| r.header(h).map(str::to_string), now_ms), format!("http {c}"))
                 }
-                Err(_) => last = "transport error".into(),
-            }
+                Err(_) => (false, None, "transport error".to_string()),
+            };
+            attempt += 1;
+            let jitter = std::time::Duration::from_millis(rand::thread_rng().gen_range(0..=HS_JITTER_MS));
+            let Some(d) = retry_wait(rate_limited, reset, attempt, jitter, t0.elapsed(), self.budget) else {
+                bail!(
+                    "hypersync {what}: {last}; retry budget {}s spent after {attempt} tries",
+                    self.budget.as_secs()
+                );
+            };
+            eprintln!(
+                "hypersync {what}: {last}, try {attempt}, waiting {:.1}s ({}; {:.0}s of {}s budget used)",
+                d.as_secs_f64(),
+                match (rate_limited, reset) {
+                    (true, Some(_)) => "rate-limit reset header",
+                    (true, None) => "no reset header, 60s fallback",
+                    (false, Some(_)) => "retry-after",
+                    (false, None) => "back-off",
+                },
+                t0.elapsed().as_secs_f64(),
+                self.budget.as_secs()
+            );
+            self.lim.back_off(std::time::Instant::now(), d);
         }
-        bail!("hypersync {what}: {last}")
     }
 
     fn post(&self, chain: u64, body: &Value) -> Result<Value> {
@@ -1173,7 +1253,7 @@ fn main() -> Result<()> {
         day_start_ms(a.from) as u64,
         (day_start_ms(a.to) + MS_PER_DAY) as u64,
     );
-    let hs = Hs::new()?;
+    let hs = Hs::new(&a.hs_key_env, a.hs_rps, a.hs_max_retry_secs)?;
     let mut bounds: HashMap<u64, (u64, u64)> = HashMap::new();
     let mut legs = vec![];
     let mut used = vec![];
@@ -1344,7 +1424,7 @@ fn main() -> Result<()> {
             "notes": ["depth: constant event liquidity over the band (v4), optimistic vs live tick walk; curve depth = 4 x floor",
                       "curve price is a fill price from TokenExchange amounts, fee-unbiased by fee_bps",
                       "no venue trust / chain-dark gates; no warmup stall-credit (any red second restarts warmup)"],
-            "weights": "default", "backfill": true, "hypersync_max_rps": HS_RPS,
+            "weights": "default", "backfill": true, "hypersync_max_rps": a.hs_rps,
             "config_sha256": cfg_sha,
             "tool_commit": option_env!("SF_GIT_SHA").unwrap_or("unknown"),
             "tool_dirty": option_env!("SF_GIT_DIRTY").unwrap_or("unknown"),
@@ -1448,16 +1528,81 @@ mod tests {
     }
 
     #[test]
-    fn limiter_spaces_calls_and_honours_backoff() {
-        let l = Limiter::new(5);
+    fn bucket_spaces_calls_and_honours_backoff() {
+        let l = Bucket::new(5.0).unwrap();
         let t = std::time::Instant::now();
-        let waits: Vec<_> = (0..4).map(|_| l.reserve(t)).collect();
-        let ms: Vec<u128> = waits.iter().map(|d| d.as_millis()).collect();
+        let ms: Vec<u128> = (0..4).map(|_| l.reserve(t).as_millis()).collect();
         assert_eq!(ms, vec![0, 200, 400, 600]);
-        // never more than 5 starts in any 1 s window
-        assert!(waits[4 - 1] - waits[0] >= std::time::Duration::from_millis(600));
-        l.back_off(std::time::Duration::from_secs(3));
-        assert!(l.reserve(std::time::Instant::now()) >= std::time::Duration::from_millis(2900));
+        let now = std::time::Instant::now();
+        l.back_off(now, std::time::Duration::from_secs(3));
+        assert!(l.reserve(now) >= std::time::Duration::from_millis(2999));
+    }
+
+    #[test]
+    fn bucket_fractional_rate_is_shared_across_threads() {
+        // 0.8 rps = one token per 1250 ms, never more than 48 per minute.
+        let l = std::sync::Arc::new(Bucket::new(0.8).unwrap());
+        let t = std::time::Instant::now();
+        let mut waits: Vec<u128> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..4).map(|_| { let l = l.clone(); sc.spawn(move || l.reserve(t).as_millis()) }).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        waits.sort();
+        assert_eq!(waits, vec![0, 1250, 2500, 3750]);
+        assert_eq!(l.reserve(t + std::time::Duration::from_secs(60)), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn bucket_rejects_bad_rates() {
+        for r in [0.0, -1.0, f64::NAN, f64::INFINITY, 5.01] {
+            assert!(Bucket::new(r).is_err(), "{r}");
+        }
+        assert!(Bucket::new(5.0).is_ok() && Bucket::new(0.01).is_ok());
+    }
+
+    #[test]
+    fn parses_reset_headers() {
+        let s = std::time::Duration::from_secs;
+        let now = 1_766_300_000_000u64; // unix ms
+        let h = |k: &'static str, v: &'static str| move |n: &str| (n == k).then(|| v.to_string());
+        assert_eq!(reset_wait(h("x-ratelimit-reset", "42"), now), Some(s(42)));
+        assert_eq!(reset_wait(h("x-ratelimit-reset", " 1.2 "), now), Some(std::time::Duration::from_millis(1200)));
+        assert_eq!(reset_wait(h("ratelimit-reset", "7"), now), Some(s(7)));
+        assert_eq!(reset_wait(h("retry-after", "9"), now), Some(s(9)));
+        // epoch seconds and epoch millis become deltas; past resets wait 0
+        assert_eq!(reset_wait(h("x-ratelimit-reset", "1766300030"), now), Some(s(30)));
+        assert_eq!(reset_wait(h("x-ratelimit-reset", "1766300045000"), now), Some(s(45)));
+        assert_eq!(reset_wait(h("x-ratelimit-reset", "1766299990"), now), Some(s(0)));
+        // capped, and junk / absent headers fall through to None
+        assert_eq!(reset_wait(h("x-ratelimit-reset", "86400"), now), Some(s(HS_RESET_CAP_S)));
+        assert_eq!(reset_wait(h("x-ratelimit-reset", "soon"), now), None);
+        assert_eq!(reset_wait(h("retry-after", "Wed, 21 Oct 2026 07:28:00 GMT"), now), None);
+        assert_eq!(reset_wait(h("x-ratelimit-reset", "-3"), now), None);
+        assert_eq!(reset_wait(|_: &str| None, now), None);
+        // retry-after wins over x-ratelimit-reset
+        let both = |n: &str| match n { "retry-after" => Some("5".into()), "x-ratelimit-reset" => Some("50".into()), _ => None };
+        assert_eq!(reset_wait(both, now), Some(s(5)));
+    }
+
+    #[test]
+    fn retry_waits_for_reset_then_fails_closed() {
+        let s = std::time::Duration::from_secs;
+        let j = std::time::Duration::from_millis(700);
+        let b = s(900);
+        // 429: reset header + jitter, else 60 s fallback + jitter
+        assert_eq!(retry_wait(true, Some(s(42)), 1, j, s(0), b), Some(s(42) + j));
+        assert_eq!(retry_wait(true, None, 1, j, s(0), b), Some(s(60) + j));
+        // 5xx / transport: 2, 4, 8 .. capped 60 s
+        let z = std::time::Duration::ZERO;
+        let bo: Vec<u64> = (1..=7).map(|n| retry_wait(false, None, n, z, s(0), b).unwrap().as_secs()).collect();
+        assert_eq!(bo, vec![2, 4, 8, 16, 32, 60, 60]);
+        // budget: a wait that would end past it is refused
+        assert_eq!(retry_wait(true, None, 15, j, s(840), b), None);
+        assert_eq!(retry_wait(true, None, 14, z, s(840), b), Some(s(60)));
+        // a 429 storm with 60 s fallbacks stops after at most 15 tries in 900 s
+        let (mut el, mut n) = (z, 0u32);
+        while let Some(d) = retry_wait(true, None, n + 1, j, el, b) { el += d; n += 1; }
+        assert!(n <= 15 && el <= b, "{n} {el:?}");
     }
 
     #[test]
