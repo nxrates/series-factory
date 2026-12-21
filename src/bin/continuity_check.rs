@@ -804,8 +804,13 @@ fn level_check(data_root: &Path, id: u64, from: NaiveDate, to: NaiveDate, cfg: &
     let (live, live_bf) = load_live(&cfg.root, ref_id, sig_from, to)?;
     let (bridge, bridge_bf) = load_live(&cfg.root, cfg.bridge_id, sig_from, to)?;
     let (tol, step) = (cfg.tol_ms, cfg.step_ms);
+    // The ratio of a series' last row at or before t (within tol) to the bridge AT THAT ROW'S
+    // ts: a stale row over a fresh bridge would mix two instants (a bridge move posing as a
+    // level offset at every stitch).
     let ratio = |rows: &[Row], t: i64| -> Option<f64> {
-        Some(fresh_mid(rows, t, tol)? / fresh_mid(&bridge, t, tol)?).filter(|v| *v > 0.0 && v.is_finite())
+        let r = rows.get(rows.partition_point(|r| r.ts <= t).checked_sub(1)?)?;
+        (t - r.ts <= tol).then_some(())?;
+        Some(r.mid / fresh_mid(&bridge, r.ts, tol)?).filter(|v| *v > 0.0 && v.is_finite())
     };
     let sigma = series_factory::jump::sigma_daily_sparse(|t| ratio(&live, t), step, day_start_ms(sig_from), rs, 0.5);
     let csv = cfg.ref_csv.as_deref().map(load_csv).transpose()?;
@@ -1696,8 +1701,10 @@ mod tests {
         // ratio sigma, not the bridge's: thr = 10 * 1e-5 * ~2 (alternating) ~ 2 bp
         let thr = v["threshold_bps"].as_f64().unwrap();
         assert!(thr > 1.0 && thr < 3.0, "{v}");
-        assert_eq!(v["points"], 1440 - 300, "{v}");
-        assert!(v["max_abs_bps"].as_f64().unwrap() < 1e-6, "{v}");
+        // the last live row (09:59) stays fresh (max_gap) at 10:00: 1440 - 299 points
+        assert_eq!(v["points"], 1141, "{v}");
+        // a stale live row is divided by the bridge at ITS ts: only the 0.2 bp ratio wiggle
+        assert!(v["max_abs_bps"].as_f64().unwrap() < 0.21, "{v}");
         let st = v["stitches"].as_array().unwrap();
         assert_eq!(st.len(), 2, "{v}");
         assert_eq!(st[0]["edge"], "ref_end");
@@ -1713,7 +1720,7 @@ mod tests {
         let v = run_level(&live, &stg, None);
         assert_eq!(v["ok"], false, "{v}");
         assert!((v["mean_bps"].as_f64().unwrap() - 3.0).abs() < 0.01, "{v}");
-        assert_eq!(v["over_threshold"], 1440 - 300, "{v}");
+        assert_eq!(v["over_threshold"], 1141, "{v}");
         // the same staged day passes the return check vs the live series (offset cancels)
         let d: NaiveDate = "2026-12-15".parse().unwrap();
         let cfg = JumpCfg { ref_root: live.clone(), ref_id: LV_BRIDGE, k: 10.0, step_ms: 60_000, sigma: None, edge_tol_ms: 60_000, lag_ms: 0, seam_root: None };
@@ -1746,7 +1753,7 @@ mod tests {
         let v = run_level(&live, &stg, None);
         assert_eq!(v["ok"], true, "{v}");
         assert_eq!(v["live_backfill_rows_dropped"], 300, "{v}");
-        assert_eq!(v["points"], 1440 - 300, "{v}");
+        assert_eq!(v["points"], 1141, "{v}");
         std::fs::remove_dir_all(&live).ok();
         std::fs::remove_dir_all(&stg).ok();
         // no live asset in the trailing window -> no sigma -> fail, never a pass
