@@ -2393,7 +2393,7 @@ mod tests {
         recs.push(bf);
         recs.sort_by_key(|r| r.shard_ts_ms());
         std::fs::write(shard_path(&dir, d, "idx"), bytemuck::cast_slice(&recs)).unwrap();
-        let e = load_bridge(&root, "USDC", day0, day0 + 599_000, day0, 0.98, 1.02).unwrap_err();
+        let Err(e) = load_bridge(&root, "USDC", day0, day0 + 599_000, day0, 0.98, 1.02) else { panic!("a bridge with a BACKFILL row was accepted") };
         assert!(format!("{e:#}").contains("1 BACKFILL-flagged rows"), "{e:#}");
         std::fs::remove_dir_all(&root).ok();
     }
