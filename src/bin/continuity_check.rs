@@ -1092,7 +1092,7 @@ mod tests {
         write_day(&root, ref_id, day, &refs);
         let d: NaiveDate = day.parse().unwrap();
         let r = check(&root, id, Some(d), Some(d), 60_000, 60_000,
-            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 10_000 }), 10, 100, &[]).unwrap();
+            Some(&JumpCfg { ref_root: root.clone(), ref_id, k: 10.0, step_ms: 60_000, sigma: Some(0.01), edge_tol_ms: 10_000, lag_ms: 0 }), 10, 100, &[]).unwrap();
         assert!(r["jump"]["ref_missing"].as_u64().unwrap() > 0, "ref ending inside the step must count its tail: {r}");
         std::fs::remove_dir_all(&root).ok();
     }
