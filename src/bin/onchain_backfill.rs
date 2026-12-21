@@ -32,6 +32,9 @@
 //! * Venue trust, chain-dark state and block-age gates are not modeled (always trusted/fresh).
 //! * SYRUPUSDC: no vault-rate leg and no rate anchor (no free archive RPC): pool composite only,
 //!   peg-band gate skipped.
+//! * Quote -> USD: each leg's TWAP stays in its pool quote and converts at t by the NXR
+//!   `<Q>/USD` `.idx` mid at t (`--bridge-root`, read-only), as live core converts a ticker to
+//!   its storage quote: the jump check's reference is that same series at that same instant.
 //! * Heartbeat: a record is emitted on a mid change and at most 5 s apart. Header provider 0
 //!   (composite), flags BACKFILL | NO_BOOK | CONF_ACTIVE.
 
@@ -48,18 +51,22 @@ use nxr_onchain::registry::{load_section, PoolDesc, PoolKind, RpcRow};
 use nxr_sdk::ipc::record::IndexRecord;
 use nxr_sdk::resolve_ticker_id;
 use nxr_sdk::shard::{
-    day_start_ms, FLAG_CONF_ACTIVE, FLAG_HEARTBEAT_SENTINEL, FLAG_HISTORICAL_BACKFILL, FLAG_NO_BOOK,
-    MS_PER_DAY,
+    day_start_ms, ShardRecord, FLAG_CONF_ACTIVE, FLAG_HEARTBEAT_SENTINEL, FLAG_HISTORICAL_BACKFILL,
+    FLAG_NO_BOOK, MS_PER_DAY,
 };
 use serde_json::{json, Value};
 use series_factory::sharding::{
-    idx_dir, list_shards, manifest_path, shard_entry_for_idx, shard_path, write_manifest, Manifest,
+    idx_dir, list_shards, manifest_path, shard_entry_for_idx, shard_path, ts_ms_to_utc_date, write_manifest, Manifest,
 };
 use sha3::{Digest, Keccak256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const Q96: f64 = 79228162514264337593543950336.0;
+/// Build identity, stamped by build.rs (`SF_GIT_SHA` build-arg in the image, else git). Read
+/// from a file in OUT_DIR, not `option_env!`: an included file is part of every cache key.
+const TOOL_COMMIT: &str = include_str!(concat!(env!("OUT_DIR"), "/sf_git_sha"));
+const TOOL_DIRTY: &str = include_str!(concat!(env!("OUT_DIR"), "/sf_git_dirty"));
 const DEC: u8 = 6;
 const LOOKBACK_MS: u64 = 7 * 86_400_000;
 /// Owner cap on total HyperSync requests per second (`--hs-rps` must stay at or under it).
@@ -108,8 +115,10 @@ struct Args {
     /// Staging root (required; never a live data dir).
     #[arg(long)]
     out_root: PathBuf,
-    #[arg(long, default_value = "https://api.nxrates.com")]
-    quote_ohlc_url: String,
+    /// NXR data root (read-only) holding the `<Q>/USD` `.idx` series that convert pool quotes
+    /// to USD: the same series continuity-check reads as the jump reference.
+    #[arg(long, default_value = "/data")]
+    bridge_root: PathBuf,
     /// Replace existing shards.
     #[arg(long)]
     force: bool,
@@ -352,7 +361,7 @@ struct Leg {
     ev: Vec<(u64, f64, f64)>,
 }
 
-/// Quote -> USD marks (ts_ms, open), ts-ascending.
+/// Quote -> USD marks (ts_ms, mid), ts-ascending: the NXR `<Q>/USD` `.idx`, one row per second.
 #[derive(Clone)]
 struct Quote(Vec<(u64, f64)>);
 
@@ -360,18 +369,18 @@ impl Quote {
     #[cfg(test)]
     fn new(bars: Vec<(u64, f64)>, start: u64, end: u64) -> Result<Self> { Self::new_band(bars, start, end, 0.98, 1.02) }
     fn new_band(bars: Vec<(u64, f64)>, start: u64, end: u64, lo: f64, hi: f64) -> Result<Self> {
-        let first = bars.first().ok_or_else(|| anyhow!("no USDC-USD bars"))?;
+        let first = bars.first().ok_or_else(|| anyhow!("no bridge rows"))?;
         if first.0 > start {
-            bail!("USDC-USD bars start after the grid start");
+            bail!("bridge rows start after the grid start");
         }
         if bars.iter().any(|b| !(lo..=hi).contains(&b.1)) {
             bail!("bridge bar outside {lo}..{hi}");
         }
         if bars.windows(2).any(|w| w[1].0 - w[0].0 > MAX_QUOTE_GAP_MS) {
-            bail!("USDC-USD bar gap over 5 min");
+            bail!("bridge row gap over 5 min");
         }
         if bars.last().unwrap().0 + MAX_QUOTE_GAP_MS < end {
-            bail!("USDC-USD bars end more than 5 min before the range end");
+            bail!("bridge rows end more than 5 min before the range end");
         }
         Ok(Self(bars))
     }
@@ -387,7 +396,6 @@ impl Quote {
 /// continuous warmup) -> record on mid change or every `HEARTBEAT_MS`.
 fn run_grid(
     legs: &[Leg],
-    _q: &Quote,
     p: &Params,
     ticker: u64,
     from_ms: u64,
@@ -429,22 +437,22 @@ fn run_grid(
                 dropped[i] += u64::from(t >= from_ms);
                 continue;
             }
-            // Bridge leg price/depth from its pool quote to USD: price * quote_usd.
+            // Live math: the TWAP stays in the pool quote and converts at t
+            // (`twap * quote_px` in `composite`) by the NXR <Q>/USD mark at t, the
+            // same series and instant the jump check reads as its reference. A
+            // bridge folded into the TWAP entered a quote move one window late
+            // (12-18 08:07: checked +1.07 bp vs reference -1.27 bp on every stable).
             let qpx = p.bridges.get(&l.quote_sym).map(|b| b.at(t)).unwrap_or(f64::NAN);
             if !qpx.is_finite() || qpx <= 0.0 { continue; }
-            samples[i].push(Sample {
-                ts_ms: t,
-                price: price * qpx,
-                depth_usd: depth_usd * qpx,
-            });
+            samples[i].push(Sample { ts_ms: t, price, depth_usd });
             let lo = samples[i].partition_point(|s| s.ts_ms + p.twap_ms + p.max_age_ms < t);
             if let Some((px, d)) = twap(&samples[i][lo..], t.saturating_sub(p.twap_ms), t) {
                 views.push(PoolView {
                     id: l.id.clone(),
                     twap: px,
-                    depth_usd: d,
+                    depth_usd: d * qpx,
                     age_ms: 0,
-                    quote_px: 1.0,
+                    quote_px: qpx,
                     // One section floor for every leg (no pool-row overrides
                     // here), so no leg is below_section: the old single
                     // min_depth semantics.
@@ -981,45 +989,43 @@ fn paginate<T>(
     Ok(out)
 }
 
-fn fetch_quote_pair(url: &str, pair: &str, from_ms: u64, to_ms: u64, start: u64, lo: f64, hi: f64) -> Result<Quote> {
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(std::time::Duration::from_secs(60))
-        .build();
-    let mut bars: Vec<(u64, f64)> = vec![];
-    let mut s = from_ms;
-    while s < to_ms {
-        let e = (s + 5 * MS_PER_DAY as u64).min(to_ms);
-        let body = agent
-            .get(&format!(
-                "{}/v1/ohlc/{pair}?tf=60&from={s}&to={e}",
-                url.trim_end_matches('/')
-            ))
-            .set("Accept", "application/json")
-            .set("User-Agent", "curl/8")
-            .call()
-            .map_err(|e| anyhow!("quote ohlc: {e}"))?
-            .into_string()?;
-        let v: Value = serde_json::from_str(&body)?;
-        let arr = v
-            .as_array()
-            .or_else(|| v["data"].as_array())
-            .ok_or_else(|| anyhow!("quote ohlc: not an array"))?;
-        for b in arr {
-            if let (Some(ts), Some(o)) = (qty(&b["ts"]), b["open"].as_f64()) {
-                bars.push((if ts < 100_000_000_000 { ts * 1000 } else { ts }, o));
+/// `<sym>/USD` marks from the NXR `.idx` under `root` (read-only), days of `[from_ms, to_ms)`:
+/// the last mid at or before each second, so `Quote::at(t)` on the 1 s grid equals
+/// continuity-check's `mid_at(reference, t)`. Same cover / gap / range checks as `Quote::new_band`.
+fn load_bridge(root: &Path, sym: &str, from_ms: u64, to_ms: u64, start: u64, lo: f64, hi: f64) -> Result<Quote> {
+    let ticker = format!("{sym}/USD");
+    let id = nxr_sdk::try_resolve_ticker_id(&ticker).ok_or_else(|| anyhow!("{ticker}: no MITCH id"))?;
+    let dir = idx_dir(root, id);
+    let (d0, d1) = (ts_ms_to_utc_date(from_ms as i64), ts_ms_to_utc_date(to_ms.saturating_sub(1) as i64));
+    let mut rows: Vec<(u64, f64)> = vec![];
+    for (d, p) in list_shards(&dir, "idx").with_context(|| format!("{ticker} bridge: list {}", dir.display()))? {
+        if d < d0 || d > d1 {
+            continue;
+        }
+        for r in nxr_sdk::shard::read_shard_aligned::<IndexRecord>(&p)? {
+            let (ts, i) = (r.shard_ts_ms(), r.index);
+            if ts >= 0 {
+                rows.push((ts as u64, (i.bid + i.ask) * 0.5));
             }
         }
-        s = e;
     }
-    bars.sort_by_key(|b| b.0);
-    bars.dedup_by_key(|b| b.0);
-    Quote::new_band(bars, start, to_ms, lo, hi)
+    Quote::new_band(per_second(rows), start, to_ms, lo, hi).with_context(|| format!("{ticker} bridge ({id}) under {}", dir.display()))
 }
 
-fn fetch_quote(url: &str, from_ms: u64, to_ms: u64, start: u64) -> Result<Quote> {
-    fetch_quote_pair(url, "USDC-USD", from_ms, to_ms, start, 0.98, 1.02)
+/// Last row of each second `(s - 1000, s]`, ts kept: `at(t)` for a whole second `t` is
+/// still the last row at or before `t`. Stable sort, so a same-ts later row wins.
+fn per_second(mut rows: Vec<(u64, f64)>) -> Vec<(u64, f64)> {
+    rows.sort_by_key(|r| r.0);
+    let mut out: Vec<(u64, f64)> = Vec::with_capacity(rows.len().min(1 << 20));
+    for r in rows {
+        match out.last_mut() {
+            Some(l) if l.0.div_ceil(1000) == r.0.div_ceil(1000) => *l = r,
+            _ => out.push(r),
+        }
+    }
+    out
 }
+
 /// First `need` equal 32-byte answers (`0x` + 64 hex), else None.
 fn agree(answers: &[String], need: usize) -> Option<String> {
     let ok: Vec<&String> = answers.iter().filter(|a| a.len() == 66).collect();
@@ -1028,37 +1034,80 @@ fn agree(answers: &[String], need: usize) -> Option<String> {
         .map(|a| (*a).clone())
 }
 
-/// `eth_call` at latest: a 32-byte answer that two config RPCs agree on (one if only one is configured).
+/// One RPC's reply to an `eth_call`.
+enum Ans {
+    Word(String),
+    /// 429 / 408 / 5xx, transport fault or a JSON-RPC error: worth another round.
+    Retry,
+    /// Any other non-2xx or an unreadable body: never retried.
+    Fail,
+}
+
+/// Rounds of `eth_call` over the config RPCs before giving up (backoff 2, 4, 8 s between).
+const ETH_CALL_ROUNDS: u32 = 4;
+
+/// Ask each RPC (`call(i)`) until `need` agree; an RPC that answered is not asked again. A round
+/// with a retryable failure is repeated (after `sleep(round)`), at most `rounds` rounds.
+fn agree_retrying(n: usize, need: usize, rounds: u32, mut call: impl FnMut(usize) -> Ans, mut sleep: impl FnMut(u32)) -> Option<String> {
+    let mut got: Vec<Option<String>> = vec![None; n];
+    for round in 1..=rounds {
+        let mut retry = false;
+        for i in 0..n {
+            if got[i].is_some() {
+                continue;
+            }
+            match call(i) {
+                Ans::Word(w) => {
+                    got[i] = Some(w);
+                    let ws: Vec<String> = got.iter().flatten().cloned().collect();
+                    if let Some(a) = agree(&ws, need) {
+                        return Some(a);
+                    }
+                }
+                Ans::Retry => retry = true,
+                Ans::Fail => {}
+            }
+        }
+        if !retry || round == rounds {
+            break;
+        }
+        sleep(round);
+    }
+    None
+}
+
+/// `eth_call` at latest: a 32-byte answer that two config RPCs agree on (one if only one is
+/// configured). A rate-limited / flaky RPC is retried (12-21 WEETH staging: rpc 1 HTTP 429).
 fn eth_call(rpcs: &[RpcRow], to: &str, data: &str) -> Result<String> {
     let http = btr_rpc::env_http(std::time::Duration::from_secs(15))?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let need = rpcs.len().min(2);
-    let mut answers = vec![];
-    for (i, row) in rpcs.iter().enumerate() {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "eth_call",
-                          "params": [{"to": to, "data": data}, "latest"]});
-        let Ok(r) = rt.block_on(http.post_json(&row.endpoint().url, &body)) else {
-            tracing::warn!(rpc = i, "eth_call failed");
-            continue;
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "eth_call",
+                      "params": [{"to": to, "data": data}, "latest"]});
+    let call = |i: usize| {
+        let Ok(r) = rt.block_on(http.post_json(&rpcs[i].endpoint().url, &body)) else {
+            tracing::warn!(rpc = i, "eth_call transport fault");
+            return Ans::Retry;
         };
         if !(200..300).contains(&r.status) {
             tracing::warn!(rpc = i, status = r.status, "eth_call failed");
-            continue;
+            return if retryable(r.status) { Ans::Retry } else { Ans::Fail };
         }
-        let v: Value = serde_json::from_slice(&r.body)?;
-        if let Some(res) = v["result"].as_str() {
-            answers.push(res.to_lowercase());
-            if let Some(a) = agree(&answers, need) {
-                return Ok(a);
-            }
+        match serde_json::from_slice::<Value>(&r.body) {
+            Ok(v) => match v["result"].as_str() {
+                Some(res) => Ans::Word(res.to_lowercase()),
+                None if v.get("error").is_some() => Ans::Retry,
+                None => Ans::Fail,
+            },
+            Err(_) => Ans::Fail,
         }
-    }
-    bail!(
-        "eth_call {to}: no {need} agreeing 32-byte answers from {} rpcs",
-        rpcs.len()
-    )
+    };
+    let sleep = |round: u32| std::thread::sleep(std::time::Duration::from_secs(2u64 << (round - 1).min(4)));
+    agree_retrying(rpcs.len(), need, ETH_CALL_ROUNDS, call, sleep).ok_or_else(|| {
+        anyhow!("eth_call {to}: no {need} agreeing 32-byte answers from {} rpcs in {ETH_CALL_ROUNDS} rounds", rpcs.len())
+    })
 }
 
 fn same_addr(word_hex: &str, token: &str) -> bool {
@@ -1379,24 +1428,23 @@ fn main() -> Result<()> {
         });
     }
     let grid_start = from_ms.saturating_sub(params.warmup_ms + params.twap_ms) / 1000 * 1000;
-    // Bridges: USDC-USD always; ETH-USD for ETH-quoted legs; USDT-USD/USDS-USD par series for USDT/USDS legs (wide sane band, else leg skipped in grid).
+    // Bridges: every leg quote -> USD from the NXR `<Q>/USD` .idx (the jump reference's own
+    // series). USDC/ETH must load; a USDT/USDS series that fails its checks drops its legs.
     let mut bridges: std::collections::BTreeMap<String, Quote> = std::collections::BTreeMap::new();
-    bridges.insert("USDC".into(), fetch_quote(&a.quote_ohlc_url, grid_start.saturating_sub(120_000), end_ms, grid_start)?);
-    let need_eth = legs.iter().any(|l| l.quote_sym == "ETH");
-    if need_eth {
-        bridges.insert("ETH".into(), fetch_quote_pair(&a.quote_ohlc_url, "ETH-USD", grid_start.saturating_sub(120_000), end_ms, grid_start, 100.0, 20000.0)?);
-    }
-    for sym in ["USDT", "USDS"] {
-        if legs.iter().any(|l| l.quote_sym == sym) {
-            match fetch_quote_pair(&a.quote_ohlc_url, &format!("{sym}-USD"), grid_start.saturating_sub(120_000), end_ms, grid_start, 0.9, 1.1) {
-                Ok(q) => { bridges.insert(sym.into(), q); }
-                Err(e) => eprintln!("warning: {sym}-USD bridge unavailable ({e:#}); {sym}-quoted legs excluded"),
-            }
+    let (b0, b1) = (grid_start.saturating_sub(120_000), end_ms);
+    for (sym, lo, hi, required) in [("USDC", 0.98, 1.02, true), ("ETH", 100.0, 20_000.0, true), ("USDT", 0.9, 1.1, false), ("USDS", 0.9, 1.1, false)] {
+        if !legs.iter().any(|l| l.quote_sym == sym) {
+            continue;
+        }
+        match load_bridge(&a.bridge_root, sym, b0, b1, grid_start, lo, hi) {
+            Ok(q) => { bridges.insert(sym.into(), q); }
+            Err(e) if !required => eprintln!("warning: {sym}/USD bridge unavailable ({e:#}); {sym}-quoted legs excluded"),
+            Err(e) => return Err(e),
         }
     }
+    let bridge_src: Vec<String> = bridges.keys().map(|q| format!("{q}/USD idx {} under {}", nxr_sdk::try_resolve_ticker_id(&format!("{q}/USD")).unwrap_or(0), a.bridge_root.display())).collect();
     params.bridges = bridges;
-    let quote = params.bridges.get("USDC").unwrap();
-    let (recs, stats) = run_grid(&legs, quote, &params, ticker_id, from_ms, end_ms);
+    let (recs, stats) = run_grid(&legs, &params, ticker_id, from_ms, end_ms);
     check_sparse(&used, &stats, a.allow_sparse)?;
     // Per-day row counts (dry-run report + sidecar).
     let mut per_day: Vec<Value> = vec![];
@@ -1417,7 +1465,7 @@ fn main() -> Result<()> {
             "legs_skipped_no_hypersync_math": skipped_legs,
             "rows_per_day": per_day, "legs_skipped": skipped_legs,
             "total_rows": recs.len(), "rows_per_day": per_day,
-            "leg_events": all_counts,
+            "leg_events": all_counts, "bridges": bridge_src,
         }))?);
         return Ok(());
     }
@@ -1457,8 +1505,9 @@ fn main() -> Result<()> {
                       "no venue trust / chain-dark gates; no warmup stall-credit (any red second restarts warmup)"],
             "weights": "default", "backfill": true, "hypersync_max_rps": a.hs_rps,
             "config_sha256": cfg_sha,
-            "tool_commit": option_env!("SF_GIT_SHA").unwrap_or("unknown"),
-            "tool_dirty": option_env!("SF_GIT_DIRTY").unwrap_or("unknown"),
+            "bridges": bridge_src, "bridge": "leg TWAP in its pool quote x NXR <Q>/USD idx mid at t (live twap * quote_px)",
+            "tool_commit": TOOL_COMMIT,
+            "tool_dirty": TOOL_DIRTY,
             "ts": Utc::now().to_rfc3339(), "source": "hypersync",
                 }))
         },
@@ -1727,7 +1776,7 @@ mod tests {
             bridges: p.bridges.clone(),
         };
         p2.bridges.insert("USDC".into(), quote_at(day0));
-        run_grid(legs, &quote_at(day0), &p2, id, day0, day0 + MS_PER_DAY as u64)
+        run_grid(legs, &p2, id, day0, day0 + MS_PER_DAY as u64)
     }
 
     fn mid(r: &(u64, IndexRecord)) -> f64 {
@@ -2054,6 +2103,147 @@ mod tests {
         );
     }
 
+    fn usdc_leg(ev: Vec<(u64, f64, f64)>) -> Vec<Leg> {
+        vec![Leg { id: "a".into(), v4: false, hooked: false, quote_sym: "USDC".into(), ev }]
+    }
+
+    /// Prod USDC/USD (1 s fixture) around the 4 minutes the 12-21 r2 probe failed on
+    /// USDTB/OUSD/MUSD/SYRUPUSDC alike: (bridge, grid from, grid end, [(minute, reference bp)]).
+    fn usdc_1218_windows() -> Vec<(Quote, u64, u64, Vec<(u64, f64)>)> {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/usdc-usd-1218-4min.csv");
+        let rows: Vec<(u64, f64)> = std::fs::read_to_string(&p)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("r,"))
+            .map(|l| {
+                let f: Vec<&str> = l.split(',').collect();
+                (f[1].parse().unwrap(), f[2].parse().unwrap())
+            })
+            .collect();
+        let d = day_start_ms("2026-12-18".parse().unwrap()) as u64;
+        let hm = |h: u64, m: u64| d + (h * 60 + m) * 60_000;
+        [
+            (hm(7, 50), hm(8, 30), vec![(hm(8, 8), -1.274), (hm(8, 9), 0.939)]),
+            (hm(21, 25), hm(22, 15), vec![(hm(21, 45), -0.947), (hm(21, 57), 1.451)]),
+        ]
+        .into_iter()
+        .map(|(from, end, mins)| {
+            let w: Vec<(u64, f64)> = rows.iter().copied().filter(|r| r.0 + 600_000 >= from && r.0 <= end + 300_000).collect();
+            (Quote::new_band(per_second(w), from - 360_000, end, 0.98, 1.02).unwrap(), from, end, mins)
+        })
+        .collect()
+    }
+
+    /// 12-18 08:07/08:08/21:44/21:56: flat USDC pools, prod USDC/USD moving ~1 bp. The old
+    /// conversion (1-min USDC-USD marks folded into the 60 s TWAP) reproduces the r2 probe
+    /// failure (checked +1.07 vs reference -1.27 bp: > 2.05 bp); the same-source conversion
+    /// (TWAP in USDC, x the NXR USDC/USD mid at t) leaves no residual on any minute.
+    #[test]
+    fn same_source_bridge_passes_the_four_shared_1218_stable_minutes() {
+        // K=10 x the r2 probe's sigma (USDC/USD 12-15..18) over 60 s: 2.047 bp.
+        let thr = 10.0 * 0.000_776_767_254_854_302_4 * (1.0f64 / 1440.0).sqrt();
+        let pool = 1.000_03;
+        let id = resolve_ticker_id("USDTB/USD");
+        let at = |r: &[(u64, IndexRecord)], t: u64| mid(&r[r.partition_point(|x| x.0 <= t) - 1]);
+        for (q, from, end, mins) in usdc_1218_windows() {
+            let start = from - 360_000;
+            let res = |r: &[(u64, IndexRecord)], m: u64| (at(r, m) / at(r, m - 60_000)).ln() - (q.at(m) / q.at(m - 60_000)).ln();
+            let mut p = params();
+            p.bridges.insert("USDC".into(), q.clone());
+            let (new, _) = run_grid(&usdc_leg(vec![(start - 1000, pool, 1e6)]), &p, id, from, end);
+            // Old: each minute's first USDC-USD mark baked into the leg price, then TWAP'd.
+            let ev = (start / 1000..end / 1000).map(|s| (s * 1000, pool * q.at(s * 1000 / 60_000 * 60_000), 1e6)).collect();
+            p.bridges.insert("USDC".into(), Quote(vec![(start - 1000, 1.0)]));
+            let (old, _) = run_grid(&usdc_leg(ev), &p, id, from, end);
+            assert!(!new.is_empty() && !old.is_empty());
+            for (m, ref_bps) in &mins {
+                let r = (q.at(*m) / q.at(m - 60_000)).ln() * 1e4;
+                assert!((r - ref_bps).abs() < 0.01, "fixture is not the incident reference at {m}: {r} vs {ref_bps}");
+                assert!(res(&old, *m).abs() > thr, "old folded bridge at {m}: {} bp", res(&old, *m) * 1e4);
+            }
+            let mut m = from + 60_000;
+            while m < end {
+                assert!(res(&new, m).abs() < 1e-9, "same-source residual at {m}: {} bp", res(&new, m) * 1e4);
+                m += 60_000;
+            }
+        }
+    }
+
+    /// The bridge ids are the jump references of the gapfill ref map (USDC/USD for the stables,
+    /// ETH/USD for the ETH wrappers): same series, not a look-alike.
+    #[test]
+    fn bridge_series_are_the_reference_series() {
+        assert_eq!(nxr_sdk::try_resolve_ticker_id("USDC/USD"), Some(452_687_840_255_410_176));
+        assert_eq!(nxr_sdk::try_resolve_ticker_id("ETH/USD"), Some(438_724_042_582_654_976));
+    }
+
+    #[test]
+    fn load_bridge_keeps_the_last_mark_of_each_second() {
+        let root = tmp("bridge");
+        let id = nxr_sdk::try_resolve_ticker_id("USDC/USD").unwrap();
+        let (d, day0) = day();
+        let rec = |ts: u64, px: f64| {
+            let header = MitchHeader::new(message_type::INDEX, 0, mitch::timestamp::from_epoch_ms(ts as i64), 1);
+            IndexRecord { header, index: Index::new(id, px, px, 0, 0, 0, 1, 0, 1, 0) }
+        };
+        // 2 marks a second (at +200 ms and +700 ms), plus one exactly on each whole second.
+        let mut recs = vec![];
+        for s in 0..600u64 {
+            let t = day0 + s * 1000;
+            recs.push(rec(t, 1.0 + s as f64 * 1e-6));
+            recs.push(rec(t + 200, 1.0 + s as f64 * 1e-6 + 1e-7));
+            recs.push(rec(t + 700, 1.0 + s as f64 * 1e-6 + 2e-7));
+        }
+        let dir = idx_dir(&root, id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(shard_path(&dir, d, "idx"), bytemuck::cast_slice(&recs)).unwrap();
+        let q = load_bridge(&root, "USDC", day0, day0 + 599_000, day0, 0.98, 1.02).unwrap();
+        for s in 1..599u64 {
+            // On the 1 s grid the kept mark is the last at or before t (the one exactly at t,
+            // not t - 300 ms): continuity-check's mid_at(reference, t).
+            let t = day0 + s * 1000;
+            assert!((q.at(t) - (1.0 + s as f64 * 1e-6)).abs() < 1e-12, "{s}");
+        }
+        // Same-ts marks: the later one wins.
+        assert_eq!(per_second(vec![(1000, 1.0), (1000, 2.0), (1500, 3.0), (2000, 4.0)]), vec![(1000, 2.0), (2000, 4.0)]);
+        assert!(q.0.len() <= 601, "one row per second: {}", q.0.len());
+        assert!(load_bridge(&root, "USDC", day0, day0 + 3_600_000, day0, 0.98, 1.02).is_err(), "ends early");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn tool_commit_is_stamped_one_token() {
+        for v in [TOOL_COMMIT, TOOL_DIRTY] {
+            assert!(!v.is_empty() && !v.chars().any(char::is_whitespace), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn eth_call_retries_a_rate_limited_rpc_but_never_a_hard_fault() {
+        let a = format!("0x{:064x}", 18);
+        // 12-21 WEETH: rpc 1 answers 429 once, then agrees -> one backoff, answer.
+        let mut asked = vec![0u32; 2];
+        let mut slept = vec![];
+        let r = agree_retrying(2, 2, ETH_CALL_ROUNDS, |i| {
+            asked[i] += 1;
+            if i == 1 && asked[1] == 1 { Ans::Retry } else { Ans::Word(a.clone()) }
+        }, |r| slept.push(r));
+        assert_eq!(r, Some(a.clone()));
+        assert_eq!((asked, slept), (vec![1, 2], vec![1]), "rpc 0 is not asked again");
+        // a hard fault (404) is not retried.
+        let mut slept = 0;
+        let r = agree_retrying(2, 2, ETH_CALL_ROUNDS, |i| if i == 0 { Ans::Word(a.clone()) } else { Ans::Fail }, |_| slept += 1);
+        assert_eq!((r, slept), (None, 0));
+        // a persistent 429 fails closed after the round budget.
+        let (mut n, mut slept) = (0, 0);
+        let r = agree_retrying(2, 2, ETH_CALL_ROUNDS, |i| { n += 1; if i == 0 { Ans::Word(a.clone()) } else { Ans::Retry } }, |_| slept += 1);
+        assert_eq!((r, n, slept), (None, 1 + ETH_CALL_ROUNDS, ETH_CALL_ROUNDS - 1));
+        // two answers that disagree never pass.
+        let b = format!("0x{:064x}", 6);
+        let r = agree_retrying(2, 2, ETH_CALL_ROUNDS, |i| Ans::Word(if i == 0 { a.clone() } else { b.clone() }), |_| {});
+        assert_eq!(r, None);
+    }
+
     #[test]
     fn refuses_a_held_writer_lock_a_symlink_and_a_live_dir() {
         let (d, day0) = day();
@@ -2161,7 +2351,7 @@ mod tests {
             let mut bridges = std::collections::BTreeMap::new();
             bridges.insert("ETH".into(), Quote(vec![(day0 - 3_600_000, eth_usd)]));
             p.bridges = bridges;
-            run_grid(&l, &Quote(vec![(day0 - 3_600_000, eth_usd)]), &p, resolve_ticker_id("WSTETH/USD"), day0, day0 + 3600_000)
+            run_grid(&l, &p, resolve_ticker_id("WSTETH/USD"), day0, day0 + 3600_000)
         };
         // wstETH trades ~1.25 ETH (mid ~3750 USD); a USD-mid band (1.0..1.3) would never pass it.
         assert!(!mk(1.25, 3000.0).0.is_empty(), "1.25 ETH ratio must pass");
