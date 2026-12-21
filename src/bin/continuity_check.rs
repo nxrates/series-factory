@@ -1361,4 +1361,47 @@ mod tests {
         let (_, d1, _) = lagged_excess(checked, &refs, t0 + 306_000, t0 + 366_000, 7_000, 60_000).unwrap();
         assert_eq!(d1, 7_000);
     }
+
+    /// Lag tolerance proposed for CBBTC vs BTC/USD (`--ref-lag CBBTC=120000`).
+    const FIXTURE_LAG_MS: i64 = 120_000;
+
+    /// The two 12-21 CBBTC staging excursions (staged cbBTC vs prod BTC/USD,
+    /// 1 s last-mid per second, +-20 min): strict K=10 flags them, a 120 s lag
+    /// excuses them, and an injected bad print in the same real data still fails.
+    fn fixture(name: &str) -> (Vec<Row>, Vec<Row>) {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+        let (mut chk, mut refs) = (vec![], vec![]);
+        for l in std::fs::read_to_string(&p).unwrap().lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
+            let f: Vec<&str> = l.split(',').collect();
+            let r = row(f[1].parse().unwrap(), f[2].parse().unwrap());
+            if f[0] == "c" { chk.push(r) } else { refs.push(r) }
+        }
+        (chk, refs)
+    }
+
+    #[test]
+    fn cbbtc_1221_excursions_fail_strict_pass_lagged_and_bad_print_still_fails() {
+        for (name, from_ms) in [("cbbtc-btc-1217-1453.csv", 1_797_519_180_000i64), ("cbbtc-btc-1218-1444.csv", 1_797_605_040_000)] {
+            let (chk, refs) = fixture(name);
+            assert!(chk.len() > 2000 && refs.len() > 2000, "{name}");
+            let (s, e) = (chk[0].ts.div_euclid(60_000) * 60_000, chk.last().unwrap().ts + 1);
+            // Same minute grid as the incident (steps from the day start).
+            let chk_in: Vec<Row> = chk.iter().copied().filter(|r| r.ts >= s).collect();
+            let strict = jump_check(&chk_in, &refs, &lag_cfg(0), s, e, 20);
+            let ex = strict["examples"].as_array().unwrap();
+            assert!(ex.iter().any(|x| x["from_ms"] == from_ms), "{name}: incident step not reproduced: {strict}");
+            assert_eq!(strict["jumps_over_k"], 1, "{name}: {strict}");
+            let lagged = jump_check(&chk_in, &refs, &lag_cfg(FIXTURE_LAG_MS), s, e, 20);
+            assert_eq!(lagged["jumps_over_k"], 0, "{name}: {lagged}");
+            assert!(lagged["lag_excused"].as_u64().unwrap() >= 1, "{name}: {lagged}");
+            assert_eq!(lagged["ref_missing"], 0, "{name}: {lagged}");
+            // Real bad shard: +200 bp for one minute 5 min after the excursion.
+            let mut bad = chk_in.clone();
+            for r in bad.iter_mut().filter(|r| (from_ms + 300_000..from_ms + 360_000).contains(&r.ts)) {
+                r.mid *= (200e-4f64).exp();
+            }
+            let b = jump_check(&bad, &refs, &lag_cfg(FIXTURE_LAG_MS), s, e, 20);
+            assert_eq!(b["jumps_over_k"], 2, "{name}: bad print must fail with lag: {b}");
+        }
+    }
 }
