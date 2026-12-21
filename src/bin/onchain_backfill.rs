@@ -64,6 +64,8 @@ const DEC: u8 = 6;
 const LOOKBACK_MS: u64 = 7 * 86_400_000;
 /// Owner cap on total HyperSync requests per second (`--hs-rps` must stay at or under it).
 const HS_RPS_MAX: f64 = 5.0;
+/// Floor for `--hs-rps` (one call per 100 s) so the token gap always fits a Duration.
+const HS_RPS_MIN: f64 = 0.01;
 /// Wait on a 429 that carries no usable reset header (HyperSync windows are 60 s).
 const HS_RESET_FALLBACK_S: u64 = 60;
 /// Longest single wait honoured from a reset header.
@@ -129,7 +131,7 @@ struct Args {
     /// Drop a leg from the composite once its last swap is older than this.
     #[arg(long, default_value_t = 6)]
     hold_cap_hours: u64,
-    /// HyperSync requests per second, one token bucket shared by every call (0 < rps <= 5).
+    /// HyperSync requests per second, one token bucket shared by every call (0.01 <= rps <= 5).
     #[arg(long, default_value_t = 0.8)]
     hs_rps: f64,
     /// Total time one HyperSync call may spend retrying (429 / 5xx / transport) before failing.
@@ -728,8 +730,8 @@ struct Bucket {
 
 impl Bucket {
     fn new(rate: f64) -> Result<Self> {
-        if !(rate.is_finite() && rate > 0.0 && rate <= HS_RPS_MAX) {
-            bail!("--hs-rps must be in (0, {HS_RPS_MAX}], got {rate}");
+        if !(rate.is_finite() && rate >= HS_RPS_MIN && rate <= HS_RPS_MAX) {
+            bail!("--hs-rps must be in [{HS_RPS_MIN}, {HS_RPS_MAX}], got {rate}");
         }
         Ok(Self {
             gap: std::time::Duration::from_secs_f64(1.0 / rate),
@@ -791,7 +793,10 @@ fn retry_wait(
     budget: std::time::Duration,
 ) -> Option<std::time::Duration> {
     let base = if rate_limited {
-        reset.unwrap_or(std::time::Duration::from_secs(HS_RESET_FALLBACK_S))
+        // a 429 with a sub-second / past reset (clock skew, "0") still waits a full window
+        reset
+            .filter(|r| *r >= std::time::Duration::from_secs(1))
+            .unwrap_or(std::time::Duration::from_secs(HS_RESET_FALLBACK_S))
     } else {
         reset.unwrap_or(std::time::Duration::from_secs((2u64 << attempt.clamp(1, 6) - 1).min(60)))
     };
@@ -861,8 +866,8 @@ impl Hs {
                 "hypersync {what}: {last}, try {attempt}, waiting {:.1}s ({}; {:.0}s of {}s budget used)",
                 d.as_secs_f64(),
                 match (rate_limited, reset) {
-                    (true, Some(_)) => "rate-limit reset header",
-                    (true, None) => "no reset header, 60s fallback",
+                    (true, Some(r)) if r >= std::time::Duration::from_secs(1) => "rate-limit reset header",
+                    (true, _) => "no usable reset header, 60s fallback",
                     (false, Some(_)) => "retry-after",
                     (false, None) => "back-off",
                 },
@@ -1554,7 +1559,7 @@ mod tests {
 
     #[test]
     fn bucket_rejects_bad_rates() {
-        for r in [0.0, -1.0, f64::NAN, f64::INFINITY, 5.01] {
+        for r in [0.0, -1.0, f64::NAN, f64::INFINITY, 5.01, 1e-20, 0.009] {
             assert!(Bucket::new(r).is_err(), "{r}");
         }
         assert!(Bucket::new(5.0).is_ok() && Bucket::new(0.01).is_ok());
@@ -1592,6 +1597,9 @@ mod tests {
         // 429: reset header + jitter, else 60 s fallback + jitter
         assert_eq!(retry_wait(true, Some(s(42)), 1, j, s(0), b), Some(s(42) + j));
         assert_eq!(retry_wait(true, None, 1, j, s(0), b), Some(s(60) + j));
+        // 429 with a past / zero reset (clock skew) still waits the full fallback window
+        assert_eq!(retry_wait(true, Some(s(0)), 1, j, s(0), b), Some(s(60) + j));
+        assert_eq!(retry_wait(false, Some(s(0)), 1, std::time::Duration::ZERO, s(0), b), Some(s(0)));
         // 5xx / transport: 2, 4, 8 .. capped 60 s
         let z = std::time::Duration::ZERO;
         let bo: Vec<u64> = (1..=7).map(|n| retry_wait(false, None, n, z, s(0), b).unwrap().as_secs()).collect();
