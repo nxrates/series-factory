@@ -228,8 +228,8 @@ impl ParamsStore {
     /// Re-read, apply the queued outcomes, mutate ONLY our own fields inside `f`,
     /// atomic-rename. The whole read-modify-rename runs under the cross-process
     /// `ParamsLock`; a lock we cannot take is an error (the caller logs it, the
-    /// queue is kept for the next write) — never a silently dropped write.
-    fn update<F: FnOnce(&mut WeightsFile)>(&self, f: F) -> Result<()> {
+    /// queue is kept for the next write) — never a silently dropped write. Returns what the file now holds.
+    fn update<F: FnOnce(&mut WeightsFile)>(&self, f: F) -> Result<WeightsFile> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let _flock = nxr_sdk::weights_schema::ParamsLock::acquire(&self.path)
             .with_context(|| format!("lock {}", self.path.display()))?;
@@ -248,7 +248,7 @@ impl ParamsStore {
         }
         pending.clear();
         *self.last_write.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
-        Ok(())
+        Ok(w)
     }
 
     /// Queue one outcome; write when `flush_every` has passed since the last write.
@@ -261,7 +261,7 @@ impl ParamsStore {
         // Back off a failing write too: the queue is kept and retried a minute later, not per ticker.
         *last = std::time::Instant::now();
         drop(last);
-        self.update(|_| {})
+        self.update(|_| {}).map(drop)
     }
 }
 
@@ -1250,6 +1250,11 @@ fn run_once(args: &Args) -> Result<()> {
         params = %work_path.display(),
         "EFFECTIVE calibration window"
     );
+    let store = ParamsStore::new(work_path.clone());
+    if let Some(Err(e)) = work_path.exists().then(|| store.read()) {
+        warn!(err = %e, "work file unreadable: seeded again from the live file");
+        std::fs::remove_file(&work_path)?;
+    }
     if !work_path.exists() && live_path.exists() {
         seed_isolated(&live_path, &work_path)?;
     }
@@ -1265,7 +1270,6 @@ fn run_once(args: &Args) -> Result<()> {
     // The live file gives the ROSTER and the prior k. Every write of the run goes to the work file
     // through `store`, which re-reads first (see ParamsStore).
     let weights_file: WeightsFile = ParamsStore::new(live_path.clone()).read()?;
-    let store = ParamsStore::new(work_path);
 
     // Run identity = start date + window, but an unfinished staging set is
     // RESUMED across days (see `resolve_run_id`): the synth pass needs ~150 min
@@ -1588,12 +1592,12 @@ fn run_once(args: &Args) -> Result<()> {
     // below need several nights, so the ids they fit keep their live k until those are complete too.
     let later = work.iter().filter(|(_, p, _)| inferred_usdc_base(p, &stablecoins).is_some()).map(|(id, ..)| *id);
     let keep = later.chain(synth_ids.iter().copied()).collect();
-    store.update(|w| {
+    let done = store.update(|w| {
         w.renko_k_per_ticker = renko_k.clone();
         w.calibrated_at = Some(nxr_sdk::now_sec());
     })?;
     if !args.canary {
-        publish(&live_path, store.read()?, &keep)?;
+        publish(&live_path, done, &keep)?;
         info!(path = %live_path.display(), k_count = renko_k.len(), "base pass published");
     }
 
@@ -1603,9 +1607,9 @@ fn run_once(args: &Args) -> Result<()> {
     // solver the base pass uses (warm start + bounded bracket fallback + ±1-rung
     // probe; see `calibrate_one_synth`); the K_FLOOR / min_pct-clamp /
     // unreachable-target guards inside it drop degenerate windows. If the fit
-    // fails, k is NOT persisted (caller keeps prior). Per-pair override or flat
+    // fails, it gets no k. Per-pair override or flat
     // default per synth.
-    let (synth_work, prefiltered) = split_unreachable_synths(synth_work, &bars_root, &cal_ext.renko_k_overrides);
+    let (mut synth_work, prefiltered) = split_unreachable_synths(synth_work, &bars_root, &cal_ext.renko_k_overrides);
     let n_prefiltered = prefiltered.len();
     if let Err(e) = store.update(|w| {
         // One write for all structural skips (was one full-file rewrite per id).
@@ -1626,6 +1630,9 @@ fn run_once(args: &Args) -> Result<()> {
         n_runnable = synth_work.len(),
         "synth calibration pass starting (structurally unreachable ids dropped pre-pass)"
     );
+    // Longest untried first: the ones that failed last night must not use up the time of those never reached.
+    let status = store.read()?.calibration_status;
+    synth_work.sort_by_key(|(id, ..)| status.get(&id.to_string()).and_then(|s| s.last_attempt));
     let (mut s_passed, mut s_skipped, mut s_failed) = (0usize, 0usize, 0usize);
     for (synth_id, synth_sym, leg_a_id, leg_b_id) in synth_work {
         // Already staged by an earlier cycle of this run_id (seeded into renko_k);
@@ -1817,7 +1824,7 @@ fn run_once(args: &Args) -> Result<()> {
 
     // Base and synth are done. Staging is retired last: a kill before that resumes and publishes again.
     let k_count = renko_k.len();
-    store.update(|w| {
+    let done = store.update(|w| {
         let at = nxr_sdk::now_sec();
         w.renko_k_per_ticker = renko_k;
         w.calibrated_at = Some(at);
@@ -1827,7 +1834,7 @@ fn run_once(args: &Args) -> Result<()> {
         }
     })?;
     if !args.canary {
-        publish(&live_path, store.read()?, &Default::default())?;
+        publish(&live_path, done, &Default::default())?;
         info!(path = %live_path.display(), k_count, "ticker-params.json updated (base+synth)");
     }
     store.update(|w| {
@@ -1840,14 +1847,21 @@ fn run_once(args: &Args) -> Result<()> {
 
 /// The only write of the live file. A complete pass replaces the map wholesale: a ticker that failed gets no prior-run k
 /// (renko_k cohort 2026-06-01: 91% of base tickers ran on one), except the ids in `keep`, whose pass is not done yet.
-/// An unfinished run with nothing new writes nothing, so an old list never gets a fresh stamp.
+/// An unfinished run with nothing new writes nothing, so an old list never gets a fresh stamp. A list under 80 % of the one in
+/// force is refused: a ticker without k loses its volatility file, and with it its measured price kernel.
 fn publish(live: &Path, done: WeightsFile, keep: &std::collections::HashSet<u64>) -> Result<()> {
+    let mut few = None;
     ParamsStore::new(live.to_path_buf()).update(|w| {
         let mut k = done.renko_k_per_ticker;
         for (id, v) in &w.renko_k_per_ticker {
             if id.parse().is_ok_and(|i| keep.contains(&i)) {
                 k.entry(id.clone()).or_insert(*v);
             }
+        }
+        let (new, old) = (k.len(), w.renko_k_per_ticker.len());
+        if new * 5 < old * 4 {
+            few = Some((new, old));
+            return;
         }
         if k == w.renko_k_per_ticker && done.last_run.as_ref().is_none_or(|r| r.finished_at.is_none()) {
             return;
@@ -1858,7 +1872,9 @@ fn publish(live: &Path, done: WeightsFile, keep: &std::collections::HashSet<u64>
         w.last_run = done.last_run;
         w.renko_k_staged.clear();
         w.staged_run_id = None;
-    })
+    })?;
+    anyhow::ensure!(few.is_none(), "not published, (new, in force) = {few:?} values: the live file stays");
+    Ok(())
 }
 
 /// Effective (window, work file). Production = no flags: config window, `<live>.calibrate`.
@@ -1981,16 +1997,16 @@ fn main() -> Result<()> {
     let args = Args::parse();
 
     loop {
-        if let Err(e) = run_once(&args) {
-            warn!(err = %e, "calibration run failed");
-        }
+        let run = run_once(&args);
         if args.once {
-            break;
+            return run; // a failed run is a failed Job
+        }
+        if let Err(e) = run {
+            warn!(err = %e, "calibration run failed");
         }
         info!("sleeping 24h until next calibration");
         std::thread::sleep(std::time::Duration::from_secs(nxr_sdk::shard::SECS_PER_DAY));
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2079,8 +2095,8 @@ mod tests {
     #[test]
     fn only_a_complete_pass_reaches_the_live_file() {
         let live = tmp_params();
-        let raw = r#"{"generated_at":"2026-12-10T19:48:18Z","venue_trust":{"a":1.5},"renko_k_per_ticker":{"1":0.5,"2":0.7,"3":0.3},
-            "calibrated_at":5,"renko_k_staged":{"1":0.5},"staged_run_id":"2026-12-19-w730"}"#;
+        let raw = r#"{"generated_at":"2026-12-10T19:48:18Z","venue_trust":{"a":1.5},"renko_k_per_ticker":{"1":0.5,"2":0.7,"3":0.3,
+            "11":0.1,"12":0.1,"13":0.1,"14":0.1,"15":0.1,"16":0.1,"17":0.1,"18":0.1,"19":0.1},"calibrated_at":5,"renko_k_staged":{"1":0.5},"staged_run_id":"2026-12-19-w730"}"#;
         std::fs::write(&live, raw).unwrap();
         let work = resolve_params(&live, None, false, 730).unwrap().1;
         seed_isolated(&live, &work).unwrap();
@@ -2094,22 +2110,28 @@ mod tests {
                     w.renko_k_per_ticker = k.iter().map(|(i, v)| (i.to_string(), *v)).collect();
                     w.calibrated_at = Some(at);
                 })
-                .unwrap();
-            store.read().unwrap()
+                .unwrap()
         };
+        fn nine<'a>(k: &[(&'a str, f64)]) -> Vec<(&'a str, f64)> {
+            [k, &["11", "12", "13", "14", "15", "16", "17", "18", "19"].map(|i| (i, 0.1))].concat()
+        }
         let json = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&live).unwrap()).unwrap();
         let crosses = [3].into();
-        publish(&live, pass(&[("1", 0.9)], 9), &crosses).unwrap();
+        let ks = |v: &serde_json::Value| ["1", "2", "3", "11"].map(|i| v["renko_k_per_ticker"][i].as_f64());
+        publish(&live, pass(&nine(&[("1", 0.9)]), 9), &crosses).unwrap();
         let v = json();
-        assert_eq!(v["renko_k_per_ticker"], serde_json::json!({"1": 0.9, "3": 0.3}), "2 failed, 3 is a cross still to do");
+        assert_eq!(ks(&v), [Some(0.9), None, Some(0.3), Some(0.1)], "2 failed, 3 is a cross still to do");
         assert_eq!((&v["calibrated_at"], &v["venue_trust"]), (&serde_json::json!(9), &serde_json::json!({"a": 1.5})));
         assert_eq!(v["generated_at"], "2026-12-10T19:48:18Z");
         assert!(ParamsStore::new(live.clone()).read().unwrap().staged_run_id.is_none());
 
-        publish(&live, pass(&[("1", 0.9)], 10), &crosses).unwrap();
+        publish(&live, pass(&nine(&[("1", 0.9)]), 10), &crosses).unwrap();
         assert_eq!(json(), v, "the next night without news keeps the old stamp");
-        publish(&live, pass(&[("1", 0.9)], 11), &Default::default()).unwrap();
-        assert_eq!(json()["renko_k_per_ticker"], serde_json::json!({"1": 0.9}), "synth pass complete: 3 failed");
+        publish(&live, pass(&nine(&[("1", 0.9)]), 11), &Default::default()).unwrap();
+        let v = json();
+        assert_eq!(ks(&v), [Some(0.9), None, None, Some(0.1)], "synth pass complete: 3 failed");
+        assert!(publish(&live, pass(&[("1", 0.8)], 12), &Default::default()).is_err(), "most tickers failed");
+        assert_eq!(json(), v);
     }
 
     #[test]
@@ -2205,8 +2227,6 @@ mod tests {
         assert_eq!(clamp_prereserve(estimate), estimate);
     }
 
-    /// The clamp must never let the reservation exceed `MAX_PRERESERVE_TICKS`,
-    /// even for the BTC OOM case (~763M estimated → 12 GB at 16 B/elem).
     #[test]
     fn a_full_vec_grows_by_a_step_not_by_doubling() {
         let mut v = Vec::with_capacity(1_000);
@@ -2214,6 +2234,8 @@ mod tests {
         assert_eq!((v.len(), v.capacity()), (1_001, 16_001_000));
     }
 
+    /// The clamp must never let the reservation exceed `MAX_PRERESERVE_TICKS`,
+    /// even for the BTC OOM case (~763M estimated → 12 GB at 16 B/elem).
     #[test]
     fn clamp_never_exceeds_cap() {
         // BTC OOM reproduction: 12211304480 bytes / 16 = 763_206_530 elements.
