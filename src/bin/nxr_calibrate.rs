@@ -8,8 +8,8 @@
 //!        - Stream the consensus `.idx` file (one per ticker_id) and build 30-min
 //!          Parkinson HLC + EMA-smoothed sigma.
 //!        - Run MTF binary-search calibration on a 1-min mid downsample.
-//!   3. Keep all progress in `<ticker-params>.calibrate`. Only a COMPLETE run (base + synth)
-//!      writes `ticker-params.json`, once ([`publish`]); a run that dies leaves it untouched.
+//!   3. Keep all progress in `<ticker-params>.calibrate`. `ticker-params.json` is written only when a
+//!      pass is COMPLETE, base then synth ([`publish`]); a run that dies in one leaves it untouched.
 //!
 //! The aggregator picks up the new multipliers on its next mtime check (see
 //! `core/src/weights.rs::maybe_reload`).
@@ -1584,6 +1584,19 @@ fn run_once(args: &Args) -> Result<()> {
         }
     }
 
+    // The base pass is complete (this run's Ok outcomes + what earlier cycles staged under this run_id): publish it. The passes
+    // below need several nights, so the ids they fit keep their live k until those are complete too.
+    let later = work.iter().filter(|(_, p, _)| inferred_usdc_base(p, &stablecoins).is_some()).map(|(id, ..)| *id);
+    let keep = later.chain(synth_ids.iter().copied()).collect();
+    store.update(|w| {
+        w.renko_k_per_ticker = renko_k.clone();
+        w.calibrated_at = Some(nxr_sdk::now_sec());
+    })?;
+    if !args.canary {
+        publish(&live_path, store.read()?, &keep)?;
+        info!(path = %live_path.display(), k_count = renko_k.len(), "base pass published");
+    }
+
     // ── Synth-pair pass (crosses; roster excludes these ids) ─────────────────
     // Runs unconditionally after the base pass, over the `synth_work` resolved
     // before the roster. Synths route through the SAME `scale_to_target_k` direct
@@ -1802,9 +1815,7 @@ fn run_once(args: &Args) -> Result<()> {
         }
     }
 
-    // Base and synth are done: the set is COMPLETE and replaces the live map wholesale, never merged per
-    // ticker ("only this pass's Ok outcomes": renko_k cohort 2026-06-01, 91% of base tickers on prior-run k).
-    // Staging is retired last: a kill before that resumes, finds nothing left to fit and publishes again.
+    // Base and synth are done. Staging is retired last: a kill before that resumes and publishes again.
     let k_count = renko_k.len();
     store.update(|w| {
         let at = nxr_sdk::now_sec();
@@ -1816,7 +1827,7 @@ fn run_once(args: &Args) -> Result<()> {
         }
     })?;
     if !args.canary {
-        publish(&live_path, store.read()?)?;
+        publish(&live_path, store.read()?, &Default::default())?;
         info!(path = %live_path.display(), k_count, "ticker-params.json updated (base+synth)");
     }
     store.update(|w| {
@@ -1827,10 +1838,21 @@ fn run_once(args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// The ONE write of the live file: a complete run's k, stamp and record; every other field stays as it is there.
-fn publish(live: &Path, done: WeightsFile) -> Result<()> {
+/// The only write of the live file. A complete pass replaces the map wholesale: a ticker that failed gets no prior-run k
+/// (renko_k cohort 2026-06-01: 91% of base tickers ran on one), except the ids in `keep`, whose pass is not done yet.
+/// An unfinished run with nothing new writes nothing, so an old list never gets a fresh stamp.
+fn publish(live: &Path, done: WeightsFile, keep: &std::collections::HashSet<u64>) -> Result<()> {
     ParamsStore::new(live.to_path_buf()).update(|w| {
-        w.renko_k_per_ticker = done.renko_k_per_ticker;
+        let mut k = done.renko_k_per_ticker;
+        for (id, v) in &w.renko_k_per_ticker {
+            if id.parse().is_ok_and(|i| keep.contains(&i)) {
+                k.entry(id.clone()).or_insert(*v);
+            }
+        }
+        if k == w.renko_k_per_ticker && done.last_run.as_ref().is_none_or(|r| r.finished_at.is_none()) {
+            return;
+        }
+        w.renko_k_per_ticker = k;
         w.calibrated_at = done.calibrated_at;
         w.calibration_status = done.calibration_status;
         w.last_run = done.last_run;
@@ -2052,31 +2074,42 @@ mod tests {
         assert_ne!(resolve_params(prod, None, true, 730).unwrap().1, work);
     }
 
-    /// A run that dies leaves the live file byte for byte; a complete one changes calibrate's fields and nothing else.
+    /// Progress and a pass without news leave the live file byte for byte; a complete pass changes calibrate's fields only,
+    /// drops a failed base ticker and keeps the ids still to do.
     #[test]
-    fn only_a_complete_run_reaches_the_live_file() {
+    fn only_a_complete_pass_reaches_the_live_file() {
         let live = tmp_params();
-        let raw = r#"{"generated_at":"2026-12-10T19:48:18Z","venue_trust":{"a":1.5},"renko_k_per_ticker":{"1":0.5,"2":0.7},"calibrated_at":5,"renko_k_staged":{"1":0.5},"staged_run_id":"2026-12-19-w730"}"#;
+        let raw = r#"{"generated_at":"2026-12-10T19:48:18Z","venue_trust":{"a":1.5},"renko_k_per_ticker":{"1":0.5,"2":0.7,"3":0.3},
+            "calibrated_at":5,"renko_k_staged":{"1":0.5},"staged_run_id":"2026-12-19-w730"}"#;
         std::fs::write(&live, raw).unwrap();
         let work = resolve_params(&live, None, false, 730).unwrap().1;
         seed_isolated(&live, &work).unwrap();
         let store = ParamsStore::with_flush(work, std::time::Duration::ZERO);
         store.stage(staged("1", Some(0.9))).unwrap();
         assert_eq!(std::fs::read_to_string(&live).unwrap(), raw, "progress stays out of the live file");
-        store
-            .update(|w| {
-                w.renko_k_per_ticker = [("1".to_string(), 0.9)].into();
-                w.calibrated_at = Some(9);
-            })
-            .unwrap();
-        let before = ParamsStore::new(live.clone()).read().unwrap();
-        publish(&live, store.read().unwrap()).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&live).unwrap()).unwrap();
-        assert_eq!(v["renko_k_per_ticker"], serde_json::json!({"1": 0.9}));
+
+        let pass = |k: &[(&str, f64)], at: u64| {
+            store
+                .update(|w| {
+                    w.renko_k_per_ticker = k.iter().map(|(i, v)| (i.to_string(), *v)).collect();
+                    w.calibrated_at = Some(at);
+                })
+                .unwrap();
+            store.read().unwrap()
+        };
+        let json = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&live).unwrap()).unwrap();
+        let crosses = [3].into();
+        publish(&live, pass(&[("1", 0.9)], 9), &crosses).unwrap();
+        let v = json();
+        assert_eq!(v["renko_k_per_ticker"], serde_json::json!({"1": 0.9, "3": 0.3}), "2 failed, 3 is a cross still to do");
         assert_eq!((&v["calibrated_at"], &v["venue_trust"]), (&serde_json::json!(9), &serde_json::json!({"a": 1.5})));
-        let after = ParamsStore::new(live).read().unwrap();
-        assert_eq!(after.generated_at, before.generated_at);
-        assert!(after.renko_k_staged.is_empty() && after.staged_run_id.is_none());
+        assert_eq!(v["generated_at"], "2026-12-10T19:48:18Z");
+        assert!(ParamsStore::new(live.clone()).read().unwrap().staged_run_id.is_none());
+
+        publish(&live, pass(&[("1", 0.9)], 10), &crosses).unwrap();
+        assert_eq!(json(), v, "the next night without news keeps the old stamp");
+        publish(&live, pass(&[("1", 0.9)], 11), &Default::default()).unwrap();
+        assert_eq!(json()["renko_k_per_ticker"], serde_json::json!({"1": 0.9}), "synth pass complete: 3 failed");
     }
 
     #[test]
