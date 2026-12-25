@@ -8,8 +8,8 @@
 //!        - Stream the consensus `.idx` file (one per ticker_id) and build 30-min
 //!          Parkinson HLC + EMA-smoothed sigma.
 //!        - Run MTF binary-search calibration on a 1-min mid downsample.
-//!   3. Merge results into `ticker-params.json` (preserving existing fields) and
-//!      stamp `calibrated_at`. Atomic write via `nxr_sdk::ipc::write_atomic`.
+//!   3. Keep all progress in `<ticker-params>.calibrate`. Only a COMPLETE run (base + synth)
+//!      writes `ticker-params.json`, once ([`publish`]); a run that dies leaves it untouched.
 //!
 //! The aggregator picks up the new multipliers on its next mtime check (see
 //! `core/src/weights.rs::maybe_reload`).
@@ -124,7 +124,7 @@ struct Args {
 
 // ── ticker-params.json store ─────────────────────────────────────────────────
 
-/// Serialized read-modify-atomic-rename access to `ticker-params.json`.
+/// Serialized read-modify-atomic-rename access to `ticker-params.json` and to the run's own work file.
 ///
 /// The file is SHARED with `nxr-weights` (hourly): it owns `generated_at` /
 /// `pair_volumes` / `exchanges`, we own the `renko_k*` / `calibration_status` /
@@ -1216,7 +1216,7 @@ fn run_once(args: &Args) -> Result<()> {
     let fx_majors = effective_list(&root.cexs.fx_majors, DEFAULT_FX_MAJORS);
 
     let nxr_cfg = nxr_sdk::NxrConfig::from_env();
-    let prod_params_path = PathBuf::from(&nxr_cfg.ticker_params_path);
+    let live_path = PathBuf::from(&nxr_cfg.ticker_params_path);
     let idx_dir = PathBuf::from(&nxr_cfg.indexes_dir);
     // Bars root holds the per-ticker `.s10` shards (the canonical vol basis).
     // `bars_dir` = `<root>/bars`; sharding helpers want the data root, so use
@@ -1237,8 +1237,8 @@ fn run_once(args: &Args) -> Result<()> {
         "series.calibration.rolling_window_days missing from {}; refusing to run on the serde default",
         cfg_path.display()
     );
-    let (window_days, params_path) = resolve_params(
-        &prod_params_path,
+    let (window_days, work_path) = resolve_params(
+        &live_path,
         args.window_days.map(|d| d as usize),
         args.canary,
         series.calibration.rolling_window_days,
@@ -1247,25 +1247,25 @@ fn run_once(args: &Args) -> Result<()> {
         window_days,
         cfg_window_days = series.calibration.rolling_window_days,
         canary = args.canary,
-        params = %params_path.display(),
+        params = %work_path.display(),
         "EFFECTIVE calibration window"
     );
-    if params_path != prod_params_path && !params_path.exists() {
-        seed_isolated(&prod_params_path, &params_path)?;
+    if !work_path.exists() && live_path.exists() {
+        seed_isolated(&live_path, &work_path)?;
     }
 
     info!(
         cfg = %cfg_path.display(),
-        params = %params_path.display(),
+        params = %work_path.display(),
         idx = %idx_dir.display(),
         parallel = args.parallel,
         "nxr-calibrate starting"
     );
 
-    // Snapshot the file for the ROSTER + prior-k reads only. Every WRITE goes
+    // The live file gives the ROSTER and the prior k. Every write of the run goes to the work file
     // through `store`, which re-reads first (see ParamsStore).
-    let store = ParamsStore::new(params_path.clone());
-    let weights_file: WeightsFile = store.read()?;
+    let weights_file: WeightsFile = ParamsStore::new(live_path.clone()).read()?;
+    let store = ParamsStore::new(work_path);
 
     // Run identity = start date + window, but an unfinished staging set is
     // RESUMED across days (see `resolve_run_id`): the synth pass needs ~150 min
@@ -1274,7 +1274,7 @@ fn run_once(args: &Args) -> Result<()> {
     // when complete, so resuming never publishes a partial set; it is dropped
     // after MAX_RESUME_DAYS so staged k never mixes data older than that.
     let today = chrono::Utc::now().date_naive();
-    let run_id = resolve_run_id(weights_file.staged_run_id.as_deref(), today, window_days);
+    let run_id = resolve_run_id(store.read()?.staged_run_id.as_deref(), today, window_days);
     let started_at = nxr_sdk::now_sec();
 
     // Build the work list: (pair, ticker_id, class). De-dupe by ticker_id since
@@ -1584,38 +1584,6 @@ fn run_once(args: &Args) -> Result<()> {
         }
     }
 
-    // PROMOTE: the base pass covered every roster ticker (this run's outcomes +
-    // whatever an earlier killed cycle staged under the same run_id), so the
-    // staged set is now a COMPLETE pass and may replace the live map wholesale.
-    //
-    // Whole-set replace, never per-ticker merge: the live map's contract is "only
-    // this pass's Ok outcomes". Merging incrementally would leave unreached or
-    // failed tickers on prior-run k — the stale-k corruption the `no k fallback`
-    // policy forbids (renko_k cohort 2026-06-01: 91% of base tickers were running
-    // on prior-run k). A killed run therefore promotes NOTHING and the live map
-    // keeps the last complete pass, which is the safe direction.
-    // `renko_k` is already `resume ∪ this run's Ok` (see the seed above), so it IS
-    // the promotable set.
-    let base_at = nxr_sdk::now_sec();
-    let promoted = renko_k.clone();
-    let promoted_count = promoted.len();
-    store.update(|w| {
-        w.renko_k_per_ticker = promoted;
-        w.calibrated_at = Some(base_at);
-        // Staging set is NOT cleared here: the synth + inferred-fallback phases
-        // still stage into it, so a kill after this point resumes those instead of
-        // redoing them. Cleared only by the final write (whole run complete) —
-        // which is also the only place `exit_reason`/`finished_at` are stamped, so
-        // `nxr_calibrate_run_completed` cannot read 1 while the synth phase is
-        // still outstanding.
-    })?;
-    info!(
-        path = %params_path.display(),
-        promoted = promoted_count,
-        resumed = resume.len(),
-        "ticker-params.json updated (base pass promoted; weights fields preserved)"
-    );
-
     // ── Synth-pair pass (crosses; roster excludes these ids) ─────────────────
     // Runs unconditionally after the base pass, over the `synth_work` resolved
     // before the roster. Synths route through the SAME `scale_to_target_k` direct
@@ -1630,7 +1598,7 @@ fn run_once(args: &Args) -> Result<()> {
         // One write for all structural skips (was one full-file rewrite per id).
         for (id, reason) in &prefiltered {
             let st = w.calibration_status.entry(id.to_string()).or_default();
-            st.last_attempt = Some(base_at);
+            st.last_attempt = Some(nxr_sdk::now_sec());
             st.last_skip_reason = Some(reason.clone());
         }
         if let Some(r) = w.last_run.as_mut() {
@@ -1834,29 +1802,45 @@ fn run_once(args: &Args) -> Result<()> {
         }
     }
 
-    // Final write (base + synth k). Through the store, so `nxr-weights` runs that
-    // landed while this pass was working are preserved instead of being reverted
-    // to the snapshot this process read at startup.
-    let final_at = nxr_sdk::now_sec();
+    // Base and synth are done: the set is COMPLETE and replaces the live map wholesale, never merged per
+    // ticker ("only this pass's Ok outcomes": renko_k cohort 2026-06-01, 91% of base tickers on prior-run k).
+    // Staging is retired last: a kill before that resumes, finds nothing left to fit and publishes again.
     let k_count = renko_k.len();
     store.update(|w| {
+        let at = nxr_sdk::now_sec();
         w.renko_k_per_ticker = renko_k;
-        w.calibrated_at = Some(final_at);
-        // Whole run done ⇒ retire the staging set; the next run_id starts fresh.
-        w.renko_k_staged.clear();
-        w.staged_run_id = None;
+        w.calibrated_at = Some(at);
         if let Some(r) = w.last_run.as_mut() {
             r.exit_reason = "completed".to_string();
-            r.finished_at = Some(final_at);
+            r.finished_at = Some(at);
         }
     })?;
-    info!(path = %params_path.display(), k_count, "ticker-params.json updated (base+synth)");
+    if !args.canary {
+        publish(&live_path, store.read()?)?;
+        info!(path = %live_path.display(), k_count, "ticker-params.json updated (base+synth)");
+    }
+    store.update(|w| {
+        w.renko_k_staged.clear();
+        w.staged_run_id = None;
+    })?;
 
     Ok(())
 }
 
-/// Effective (window, params path). Production = no flags: config window, prod
-/// path. `--canary` always gets an isolated path. A `--window-days` that differs
+/// The ONE write of the live file: a complete run's k, stamp and record; every other field stays as it is there.
+fn publish(live: &Path, done: WeightsFile) -> Result<()> {
+    ParamsStore::new(live.to_path_buf()).update(|w| {
+        w.renko_k_per_ticker = done.renko_k_per_ticker;
+        w.calibrated_at = done.calibrated_at;
+        w.calibration_status = done.calibration_status;
+        w.last_run = done.last_run;
+        w.renko_k_staged.clear();
+        w.staged_run_id = None;
+    })
+}
+
+/// Effective (window, work file). Production = no flags: config window, `<live>.calibrate`.
+/// `--canary` gets its own file and is never published. A `--window-days` that differs
 /// from the config without `--canary` is refused.
 fn resolve_params(
     prod: &Path,
@@ -1865,16 +1849,13 @@ fn resolve_params(
     cfg_window: usize,
 ) -> Result<(usize, PathBuf)> {
     let window = flag_window.unwrap_or(cfg_window);
-    if canary {
-        let mut name = prod.as_os_str().to_owned();
-        name.push(format!(".canary.w{window}"));
-        return Ok((window, PathBuf::from(name)));
-    }
     anyhow::ensure!(
-        window == cfg_window,
+        canary || window == cfg_window,
         "--window-days {window} != configured {cfg_window}: pass --canary for a non-production run"
     );
-    Ok((window, prod.to_path_buf()))
+    let mut name = prod.as_os_str().to_owned();
+    name.push(if canary { format!(".canary.w{window}") } else { ".calibrate".into() });
+    Ok((window, PathBuf::from(name)))
 }
 
 /// Copy `src` to `dst` via `<dst>.tmp` (full name + ".tmp", so canary windows
@@ -2061,13 +2042,41 @@ mod tests {
     #[test]
     fn canary_flag_isolates_and_window_mismatch_is_refused() {
         let prod = Path::new("/data/ticker-params.json");
-        assert_eq!(resolve_params(prod, None, false, 730).unwrap(), (730, prod.to_path_buf()));
-        assert_eq!(resolve_params(prod, Some(730), false, 730).unwrap().1, prod);
+        let work = PathBuf::from("/data/ticker-params.json.calibrate");
+        assert_eq!(resolve_params(prod, None, false, 730).unwrap(), (730, work.clone()));
+        assert_eq!(resolve_params(prod, Some(730), false, 730).unwrap().1, work);
         assert!(resolve_params(prod, Some(90), false, 730).is_err());
         let (w, p) = resolve_params(prod, Some(90), true, 730).unwrap();
         assert_eq!((w, p), (90, PathBuf::from("/data/ticker-params.json.canary.w90")));
         // canary at the configured window is still isolated
-        assert_ne!(resolve_params(prod, None, true, 730).unwrap().1, prod);
+        assert_ne!(resolve_params(prod, None, true, 730).unwrap().1, work);
+    }
+
+    /// A run that dies leaves the live file byte for byte; a complete one changes calibrate's fields and nothing else.
+    #[test]
+    fn only_a_complete_run_reaches_the_live_file() {
+        let live = tmp_params();
+        let raw = r#"{"generated_at":"2026-12-10T19:48:18Z","venue_trust":{"a":1.5},"renko_k_per_ticker":{"1":0.5,"2":0.7},"calibrated_at":5,"renko_k_staged":{"1":0.5},"staged_run_id":"2026-12-19-w730"}"#;
+        std::fs::write(&live, raw).unwrap();
+        let work = resolve_params(&live, None, false, 730).unwrap().1;
+        seed_isolated(&live, &work).unwrap();
+        let store = ParamsStore::with_flush(work, std::time::Duration::ZERO);
+        store.stage(staged("1", Some(0.9))).unwrap();
+        assert_eq!(std::fs::read_to_string(&live).unwrap(), raw, "progress stays out of the live file");
+        store
+            .update(|w| {
+                w.renko_k_per_ticker = [("1".to_string(), 0.9)].into();
+                w.calibrated_at = Some(9);
+            })
+            .unwrap();
+        let before = ParamsStore::new(live.clone()).read().unwrap();
+        publish(&live, store.read().unwrap()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&live).unwrap()).unwrap();
+        assert_eq!(v["renko_k_per_ticker"], serde_json::json!({"1": 0.9}));
+        assert_eq!((&v["calibrated_at"], &v["venue_trust"]), (&serde_json::json!(9), &serde_json::json!({"a": 1.5})));
+        let after = ParamsStore::new(live).read().unwrap();
+        assert_eq!(after.generated_at, before.generated_at);
+        assert!(after.renko_k_staged.is_empty() && after.staged_run_id.is_none());
     }
 
     #[test]
