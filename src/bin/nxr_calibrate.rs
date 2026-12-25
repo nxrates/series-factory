@@ -81,7 +81,7 @@ fn clamp_prereserve(estimate: usize) -> usize {
 }
 
 /// Append a tick, growing by 16M (256 MB). Doubling asks for 4 GB at the 128M-th tick, past the process cap, for a ticker
-/// that needs half of it; the largest had 112M on 12-22 and gain 1.7M a day.
+/// that needs half of it; the largest had 110M on 12-22, and they grow every day.
 fn push_tick(v: &mut Vec<(i64, f64)>, t: (i64, f64)) {
     if v.len() == v.capacity() {
         v.reserve_exact(16_000_000);
