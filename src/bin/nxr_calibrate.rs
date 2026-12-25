@@ -786,6 +786,14 @@ impl LegStream {
 /// every night. One readdir per id here, no per-id write. Returns (runnable, dropped).
 type SynthWork = Vec<(u64, &'static str, u64, u64)>;
 
+/// Longest untried first, each cross once per run: those with a verdict since the run's first day are done.
+fn order_synths<T>(work: &mut Vec<(u64, &str, T, T)>, status: &BTreeMap<String, nxr_sdk::weights_schema::TickerCalStatus>, run_id: &str) {
+    let from = run_id.get(..10).and_then(|d| d.parse::<chrono::NaiveDate>().ok()).map_or(0, |d| d.and_time(chrono::NaiveTime::MIN).and_utc().timestamp() as u64);
+    let of = |id: u64| status.get(&id.to_string());
+    work.retain(|w| !of(w.0).is_some_and(|s| s.last_attempt >= Some(from) && (s.last_error.is_some() || s.last_skip_reason.is_some())));
+    work.sort_by_key(|w| of(w.0).and_then(|s| s.last_attempt));
+}
+
 /// Pairs in `forced` (renko_k_overrides) are kept: the override short-circuits the
 /// fit and needs no `.s10`.
 fn split_unreachable_synths(
@@ -1252,8 +1260,8 @@ fn run_once(args: &Args) -> Result<()> {
     );
     let store = ParamsStore::new(work_path.clone());
     if let Some(Err(e)) = work_path.exists().then(|| store.read()) {
-        warn!(err = %e, "work file unreadable: seeded again from the live file");
-        std::fs::remove_file(&work_path)?;
+        warn!(err = %e, "work file unreadable: kept as .bad, seeded again from the live file");
+        std::fs::rename(&work_path, work_path.with_extension("bad"))?;
     }
     if !work_path.exists() && live_path.exists() {
         seed_isolated(&live_path, &work_path)?;
@@ -1630,9 +1638,7 @@ fn run_once(args: &Args) -> Result<()> {
         n_runnable = synth_work.len(),
         "synth calibration pass starting (structurally unreachable ids dropped pre-pass)"
     );
-    // Longest untried first: the ones that failed last night must not use up the time of those never reached.
-    let status = store.read()?.calibration_status;
-    synth_work.sort_by_key(|(id, ..)| status.get(&id.to_string()).and_then(|s| s.last_attempt));
+    order_synths(&mut synth_work, &store.read()?.calibration_status, &run_id);
     let (mut s_passed, mut s_skipped, mut s_failed) = (0usize, 0usize, 0usize);
     for (synth_id, synth_sym, leg_a_id, leg_b_id) in synth_work {
         // Already staged by an earlier cycle of this run_id (seeded into renko_k);
@@ -1680,6 +1686,11 @@ fn run_once(args: &Args) -> Result<()> {
             );
         }
         let synth_prior_k = prior_k_for(synth_id);
+        // Said before the fit: a cross that takes the process down is the last one of the next night, not the first.
+        store.update(|w| {
+            let st = w.calibration_status.entry(synth_id.to_string()).or_default();
+            (st.last_attempt, st.last_error, st.last_skip_reason) = (Some(nxr_sdk::now_sec()), None, None);
+        })?;
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
             calibrate_one_synth(
                 synth_id,
@@ -2484,6 +2495,16 @@ mod tests {
             }
             other => panic!("expected the s10 skip, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn crosses_are_tried_once_a_run_and_the_longest_untried_first() {
+        let day = 1_798_156_800; // 2026-12-25
+        let st = |at, err: Option<&str>| nxr_sdk::weights_schema::TickerCalStatus { last_attempt: Some(at), last_error: err.map(Into::into), ..Default::default() };
+        let status = [("1", st(day + 5, Some("x"))), ("2", st(day - 5, Some("x"))), ("3", st(day + 9, None)), ("4", st(day - 9, None))].map(|(k, v)| (k.to_string(), v)).into();
+        let mut work: Vec<_> = (1..=5).map(|i| (i, "A/B", 0u64, 0u64)).collect();
+        order_synths(&mut work, &status, "2026-12-25-w730");
+        assert_eq!(work.iter().map(|w| w.0).collect::<Vec<_>>(), [5, 4, 2, 3], "1 has its verdict; 3 took the process down");
     }
 
     /// Ids without `.s10` are dropped before the pass; ids with one are kept.
