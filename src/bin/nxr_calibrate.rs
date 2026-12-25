@@ -74,10 +74,19 @@ const MAX_PRERESERVE_TICKS: usize = 64_000_000;
 /// Clamp a pre-size estimate to [`MAX_PRERESERVE_TICKS`]. Pure sizing helper —
 /// never affects which records are loaded or their order; only the initial Vec
 /// capacity. Above the cap returns `MAX_PRERESERVE_TICKS` so the Vec grows by
-/// realloc rather than OOMing on the up-front reservation.
+/// steps ([`push_tick`]) rather than OOMing on the up-front reservation.
 #[inline]
 fn clamp_prereserve(estimate: usize) -> usize {
     estimate.min(MAX_PRERESERVE_TICKS)
+}
+
+/// Append a tick, growing by 16M (256 MB). Doubling asks for 4 GB at the 128M-th tick, past the process cap, for a ticker
+/// that needs half of it; the largest had 112M on 12-22 and gain 1.7M a day.
+fn push_tick(v: &mut Vec<(i64, f64)>, t: (i64, f64)) {
+    if v.len() == v.capacity() {
+        v.reserve_exact(16_000_000);
+    }
+    v.push(t);
 }
 
 // Synth pair registry — canonical source @ nxr_sdk::synth::pairs.
@@ -506,7 +515,7 @@ fn calibrate_one(
             if !(mid.is_finite() && mid > 0.0) {
                 continue;
             }
-            tick_prices.push((ts, mid));
+            push_tick(&mut tick_prices, (ts, mid));
         }
     }
 
@@ -971,7 +980,7 @@ fn calibrate_one_synth(
             // Full-tick synth path point (the calibration tick stream). The leg
             // merge is monotone-ascending in ts (both legs are ts-ordered and we
             // always advance the earlier side), so push preserves path order.
-            tick_prices.push((ts, mid));
+            push_tick(&mut tick_prices, (ts, mid));
         }
     }
     // Drop leg streams now — frees the two ShardStream buffers before the
@@ -2156,6 +2165,13 @@ mod tests {
 
     /// The clamp must never let the reservation exceed `MAX_PRERESERVE_TICKS`,
     /// even for the BTC OOM case (~763M estimated → 12 GB at 16 B/elem).
+    #[test]
+    fn a_full_vec_grows_by_a_step_not_by_doubling() {
+        let mut v = Vec::with_capacity(1_000);
+        (0..1_001).for_each(|i| push_tick(&mut v, (i, 1.0)));
+        assert_eq!((v.len(), v.capacity()), (1_001, 16_001_000));
+    }
+
     #[test]
     fn clamp_never_exceeds_cap() {
         // BTC OOM reproduction: 12211304480 bytes / 16 = 763_206_530 elements.
